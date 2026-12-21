@@ -1,0 +1,13 @@
+[package]
+name = "gl-net"
+description = "Ghostline networking: LAN (WebSocket + mDNS), Tor, outbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gl-proto.workspace = true
+
+[lints]
+workspace = true

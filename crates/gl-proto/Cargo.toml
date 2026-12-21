@@ -1,0 +1,12 @@
+[package]
+name = "gl-proto"
+description = "Ghostline wire types and binary encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "gl-core"
+description = "Ghostline application core: controller, command API and event stream (UI-agnostic)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gl-crypto.workspace = true
+gl-proto.workspace = true
+gl-store.workspace = true
+gl-net.workspace = true
+directories.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

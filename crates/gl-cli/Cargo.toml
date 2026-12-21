@@ -1,0 +1,17 @@
+[package]
+name = "gl-cli"
+description = "Headless Ghostline peer for testing and scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ghostline-cli"
+path = "src/main.rs"
+
+[dependencies]
+gl-core.workspace = true
+
+[lints]
+workspace = true

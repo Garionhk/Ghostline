@@ -1,0 +1,60 @@
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("SpaceGrotesk.ttf") format("truetype");
+  font-weight: 300 700;
+}
+
+:root {
+  --bg: #0a0a0b;
+  --border: #1a1a1d;
+  --text: #e9e9ec;
+  --muted: #8b8b92;
+  --accent: #ff6a00;
+  --font: "Space Grotesk", "Noto Sans TC", "Microsoft JhengHei UI", "PingFang TC", "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 14px;
+}
+
+.shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.mark {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  background: var(--accent);
+  box-shadow: 0 0 48px rgba(255, 106, 0, 0.35);
+}
+
+h1 { margin: 8px 0 0; font-size: 32px; letter-spacing: 0.5px; }
+.tagline { margin: 0; color: var(--muted); }
+
+.facts {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 6px 16px;
+  margin: 20px 0 0;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; font-family: var(--mono); font-size: 12px; }
+
+.note { color: var(--muted); font-size: 12px; }

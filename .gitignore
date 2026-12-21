@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+.DS_Store
+# local test data dirs
+/.gl-data*/
+# tauri generated
+crates/gl-app/gen/

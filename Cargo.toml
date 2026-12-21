@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = [
+    "crates/gl-crypto",
+    "crates/gl-proto",
+    "crates/gl-store",
+    "crates/gl-net",
+    "crates/gl-core",
+    "crates/gl-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+authors = ["Ghostline contributors"]
+publish = false
+
+[workspace.dependencies]
+# internal crates
+gl-crypto = { path = "crates/gl-crypto" }
+gl-proto = { path = "crates/gl-proto" }
+gl-store = { path = "crates/gl-store" }
+gl-net = { path = "crates/gl-net" }
+gl-core = { path = "crates/gl-core" }
+
+# shared third-party (further crates are added in the phase that needs them)
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
