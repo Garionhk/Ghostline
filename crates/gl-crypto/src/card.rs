@@ -1,7 +1,7 @@
 //! Contact cards: how users exchange identities out of band.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use gl_proto::{CARD_PREFIX, CardBody, MAX_NAME_LEN, Signed, from_bytes, to_bytes};
+use gl_proto::{CARD_PREFIX, CardBody, KeyBundle, MAX_NAME_LEN, Signed, from_bytes, to_bytes};
 
 use crate::{CryptoError, Identity, PeerKeys, identity::verify};
 
@@ -15,6 +15,8 @@ pub struct Card {
     pub name: String,
     /// The owner's keys.
     pub keys: PeerKeys,
+    /// The same keys with their signature, for storing.
+    pub bundle: Signed<KeyBundle>,
     /// The owner's `.onion` address, if any.
     pub onion: Option<String>,
 }
@@ -55,6 +57,7 @@ impl Card {
         Ok(Self {
             name: body.name,
             keys,
+            bundle: body.bundle,
             onion: body.onion,
         })
     }
@@ -65,7 +68,7 @@ fn valid(body: &CardBody) -> bool {
 }
 
 /// Non-empty, short, and free of characters that could disguise other text.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     let deceptive = |c: char| {
         c.is_control()
             || matches!(c, '\u{200E}' | '\u{200F}')

@@ -1,33 +1,139 @@
-//! `ghostline-cli`: a headless Ghostline peer. Phase 3 adds identity, contact
-//! and messaging subcommands; for now it reports version and data location.
+//! `ghostline-cli`: Ghostline in a terminal, for testing and scripting.
 
-use std::process::ExitCode;
+mod session;
+mod terminal;
 
-fn main() -> ExitCode {
-    let arg = std::env::args().nth(1);
-    match arg.as_deref() {
-        None | Some("info") => info(),
-        Some("--version" | "-V") => {
-            println!("ghostline-cli {}", gl_core::VERSION);
-            ExitCode::SUCCESS
-        }
-        Some(other) => {
-            eprintln!("unknown command: {other}\nusage: ghostline-cli [info | --version]");
-            ExitCode::from(2)
-        }
-    }
+use std::{path::PathBuf, process::ExitCode};
+
+use gl_core::{Core, NetConfig, paths};
+use tracing_subscriber::EnvFilter;
+
+const USAGE: &str = "\
+usage: ghostline-cli [options]
+       ghostline-cli info
+
+options:
+  --data-dir <folder>  keep data here instead of the usual place
+  --port <number>      listen on this TCP port (default: any free one)
+  --no-discovery       do not look for contacts on the local network
+  --loopback           accept connections from this computer only (for tests)
+  -V, --version        show the version
+  -h, --help           show this help
+
+Set RUST_LOG=debug to see what goes on underneath.";
+
+struct Options {
+    data_dir: PathBuf,
+    net: NetConfig,
 }
 
-fn info() -> ExitCode {
-    println!("{} {}", gl_core::APP_NAME, gl_core::VERSION);
-    match gl_core::paths::resolve_data_dir() {
-        Ok(dir) => {
-            println!("data dir: {}", dir.display());
-            ExitCode::SUCCESS
+enum Action {
+    Run(Options),
+    Info,
+    Print(String),
+}
+
+fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
+    let mut data_dir = None;
+    let mut net = NetConfig {
+        port: 0,
+        loopback: false,
+        discovery: true,
+    };
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "info" => return Ok(Action::Info),
+            "-h" | "--help" => return Ok(Action::Print(USAGE.into())),
+            "-V" | "--version" => {
+                return Ok(Action::Print(format!("ghostline-cli {}", gl_core::VERSION)));
+            }
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
+            "--port" => net.port = value()?.parse().map_err(|_| "invalid port")?,
+            "--no-discovery" => net.discovery = false,
+            "--loopback" => net.loopback = true,
+            _ => return Err(format!("unknown option: {arg}\n\n{USAGE}")),
         }
+    }
+    let data_dir = match data_dir {
+        Some(dir) => dir,
+        None => paths::resolve_data_dir().map_err(|err| err.to_string())?,
+    };
+    Ok(Action::Run(Options { data_dir, net }))
+}
+
+fn main() -> ExitCode {
+    let action = match parse(std::env::args().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match action {
+        Action::Print(text) => {
+            println!("{text}");
+            Ok(())
+        }
+        Action::Info => info(),
+        Action::Run(options) => run(options),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn info() -> Result<(), String> {
+    println!("{} {}", gl_core::APP_NAME, gl_core::VERSION);
+    let dir = paths::resolve_data_dir().map_err(|err| err.to_string())?;
+    println!("data dir: {}", dir.display());
+    Ok(())
+}
+
+fn run(options: Options) -> Result<(), String> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("error"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    let runtime = tokio::runtime::Runtime::new().map_err(|err| err.to_string())?;
+    let result = runtime.block_on(async {
+        let (core, events) = Core::start(&options.data_dir, options.net).await?;
+        println!(
+            "Ghostline {} · data in {} · port {}",
+            gl_core::VERSION,
+            options.data_dir.display(),
+            core.port()
+        );
+        session::run(core, events).await
+    });
+    // The thread waiting for keyboard input cannot be interrupted.
+    runtime.shutdown_background();
+    result.map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Result<Action, String> {
+        parse(text.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn options() {
+        let Ok(Action::Run(options)) = args("--data-dir x --port 5000 --no-discovery") else {
+            panic!("not understood");
+        };
+        assert_eq!(options.data_dir, PathBuf::from("x"));
+        assert_eq!((options.net.port, options.net.discovery), (5000, false));
+        assert!(args("--port").is_err());
+        assert!(args("--port 99999").is_err());
+        assert!(args("--nonsense").is_err());
+        assert!(matches!(args("info"), Ok(Action::Info)));
     }
 }

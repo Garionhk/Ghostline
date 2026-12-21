@@ -54,6 +54,13 @@ impl Store {
         Ok(groups)
     }
 
+    /// One group.
+    pub fn group(&self, key: GroupKey) -> Result<Group, StoreError> {
+        let mut groups = self.groups()?.into_iter();
+        let found = groups.find(|(k, _)| *k == key);
+        found.map(|(_, group)| group).ok_or(StoreError::NotFound)
+    }
+
     /// Find a group by its shared identifier.
     pub fn group_by_id(&self, id: &GroupId) -> Result<Option<(GroupKey, Group)>, StoreError> {
         Ok(self.groups()?.into_iter().find(|(_, g)| g.id == *id))

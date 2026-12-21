@@ -1,7 +1,7 @@
 # Ghostline protocol, version 1
 
-Status: the message format and cryptography below are implemented in `gl-proto`
-and `gl-crypto`. Transport details marked *planned* arrive in phases 3 and 4.
+Status: implemented in `gl-proto`, `gl-crypto`, `gl-net` and `gl-core`, except the
+Tor parts marked *planned*, which arrive in phase 4.
 **This design has not been independently reviewed.** It combines standard
 constructions, but it should get an expert review before anyone relies on it.
 
@@ -93,6 +93,9 @@ session of the peer with the smaller VK.
 The EKs of the last 1000 accepted handshakes are remembered per peer, so a
 recorded handshake cannot be replayed to revive an old session.
 
+A session that is still unanswered is replaced if it was started with a prekey the
+peer has since replaced.
+
 A frame for an unknown session without handshake data means the peer has state we
 lost. We answer by starting a new session; unacknowledged messages are sent again.
 
@@ -110,9 +113,22 @@ lost. We answer by starting a new session; unacknowledged messages are sent agai
 | `GroupInvite`, `GroupRoster` | A signed roster. |
 | `GroupAccept`, `GroupDecline`, `GroupLeave` | Membership replies to the admin. |
 | `GroupRelay` | Asks the admin to forward an encoded frame to another member. |
+| `GroupForward` | The admin passes on such a frame. |
 
 Attachments are limited to 50 MiB. File names containing path separators are
 rejected.
+
+### Delivery
+
+Everything except a receipt is confirmed with a `Receipt` for its id and sent again
+until then, first after 20 seconds, then at doubling intervals up to 5 minutes, and
+at once when the peer reconnects. Repeated messages are recognised by their id.
+
+- An attachment is confirmed when it is complete; each chunk is confirmed as well.
+- At most 8 envelopes may be unconfirmed per peer. Receipts are exempt and sent
+  first. Otherwise two peers with full windows would wait for each other forever.
+- A message the recipient cannot decrypt is not confirmed. The recipient sends a
+  `KeyUpdate`, which establishes a working session, and the sender tries again.
 
 ## 5. Groups
 
@@ -122,8 +138,10 @@ anyone's keys. The admin can still invent members. Rules: at most 30 members, no
 duplicates, the admin is a member, and an update must have the same group and
 admin and a higher epoch.
 
-Group messages are encrypted separately for each member and relayed by the admin,
-who cannot read them but does see who writes to whom, when, and roughly how much.
+Group messages are encrypted separately for each member. Members send them to the
+admin inside a `GroupRelay`; the admin confirms, stores and forwards them. The
+author keeps each message until the recipient has confirmed it too and otherwise
+sends it again every 6 hours. The admin cannot read relayed messages but does see who writes to whom, when, and roughly how much.
 Rosters contain no addresses.
 
 ## 6. Stored data
@@ -150,25 +168,47 @@ tag = first 16 bytes of HMAC-SHA256(key, floor(unix_time / 3600) as 8 bytes)
 
 Receivers accept the previous and next hour too. Anyone who has the user's card or
 shares a group with them can recognise the tag; others cannot link one hour's tag
-to the next. *Planned:* the instance name, port and IP address can still link a
-device over time, so phase 3 must randomise at least the first two.
+to the next. The service and host names are random and change with the tag. A device can still
+be followed by its IP address and, while the app runs, its port.
 
-## 8. Transport *(planned, phases 3 and 4)*
+## 8. Connections
 
-Frames travel as binary WebSocket messages, directly on the LAN or through a Tor
-onion service on virtual port 8420. A connection handshake will identify the peer
-before any frame is processed.
+Connections are TCP, directly on the LAN or, *planned*, through a Tor onion service
+on virtual port 8420.
+
+**Handshake:** [Noise](https://noiseprotocol.org/noise.html)
+`Noise_XK_25519_ChaChaPoly_SHA256` with prologue `label("channel")` and the IK keys
+as static keys. The caller must already know whom it is calling. Only that person
+learns who the caller is. The answering side hangs up unless the caller is a contact
+the user added, and otherwise sends an empty packet as a greeting.
+
+Using IK in both Noise and the session handshake is acceptable because each derives
+its keys with different, labelled functions, but a reviewer should confirm this.
+
+**Framing:** each Noise message is preceded by its length (2 bytes). The decrypted
+stream consists of packets preceded by their length (4 bytes). An empty packet is
+sent after 30 seconds of silence; 90 seconds without one end the connection.
+
+**Packets:** `0x00 ‖ frame` or `0x01 ‖ signed key bundle`. Both sides send their
+current bundle whenever they connect and when their prekey changes. Otherwise two
+people who had not met for long could each hold only prekeys the other had deleted.
+
+**While locked**, no new connections are made or accepted, because the identity key
+is not in memory. Existing ones stay open. What arrives is stored, still encrypted,
+up to 64 MiB, and processed after unlocking.
 
 ## 9. What this does and does not protect
 
 | Situation | Result |
 |---|---|
-| Network observer | Cannot read or alter messages. On the LAN, sees sender keys, timing and padded sizes. |
+| Network observer | Cannot read or alter messages, or see who is talking. Sees IP addresses, timing and padded sizes. |
+| Someone who has your contact card | Can recognise your device on a LAN they share with it. Cannot connect unless you added them. |
 | Device stolen while locked or off | Contents are as safe as the passphrase is strong. |
 | Keys stolen while unlocked | Earlier messages whose text was deleted stay unreadable, **except opening messages** (next row). A passive thief is locked out after a full round trip. |
 | **Opening messages** (sent before the first reply) | Safe if only the *sender's* keys leak. If the *recipient's* keys leak, they are readable until the recipient has deleted the prekey they used. |
 | Prekey stolen | The thief can pose as any contact towards that user when starting a session, until the prekey is deleted. This is a known property of X3DH. |
 | Malware on an unlocked device | No protection. |
 
-The policy for how often to rotate prekeys and when to delete old ones is set in
-phase 3; `Identity::rotate_prekey` is the mechanism.
+Prekeys are replaced every 7 days and the last 4 old ones are kept, so an opening
+message is safe from a later theft of keys after about 5 weeks. Admins publish a
+new roster when a member's prekey changes.

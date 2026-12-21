@@ -12,6 +12,12 @@ path = "src/main.rs"
 
 [dependencies]
 gl-core.workspace = true
+rpassword.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -12,7 +12,15 @@ gl-proto.workspace = true
 gl-store.workspace = true
 gl-net.workspace = true
 directories.workspace = true
+mime_guess.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

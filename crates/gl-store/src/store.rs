@@ -87,6 +87,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Skip waiting for the disk. Only for tests: after a power cut, ratchet
+    /// keys could be used twice.
+    #[doc(hidden)]
+    pub fn unsafe_fast_for_tests(&self) -> Result<(), StoreError> {
+        self.sql("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY")
+    }
+
     // ---- key store ----
 
     /// The encrypted key store, or `None` before an identity was created.
@@ -211,12 +218,13 @@ impl Store {
 
     // ---- wiping ----
 
-    /// Destroy everything this store holds. Works while locked.
+    /// Destroy everything this store holds, leaving it new and empty. Works
+    /// while locked.
     ///
     /// The key store goes first, because without it the rest is unreadable
     /// even if the process is killed or a file cannot be removed. Later steps
     /// run even if earlier ones fail; the first error is returned.
-    pub fn wipe(mut self) -> Result<(), StoreError> {
+    pub fn wipe(&mut self) -> Result<(), StoreError> {
         self.lock();
         let destroy_keys = self
             .conn
@@ -224,18 +232,20 @@ impl Store {
             .and_then(|_| self.conn.execute("DELETE FROM keystore", []))
             .map_err(StoreError::from)
             .map(drop);
-        let close = self.conn.close().map_err(|(_, err)| err.into());
+        let placeholder = Connection::open_in_memory()?;
+        let conn = std::mem::replace(&mut self.conn, placeholder);
+        let close = conn.close().map_err(|(_, err)| err.into());
         let db = self.dir.join(DB_FILE_NAME);
         let journal = self.dir.join(format!("{DB_FILE_NAME}-journal"));
-        [
+        let steps = [
             destroy_keys,
             close,
             shred(&db).map_err(Into::into),
             shred(&journal).map_err(Into::into),
             self.files.shred_all().map_err(Into::into),
-        ]
-        .into_iter()
-        .collect()
+        ];
+        *self = Self::open(&self.dir.clone())?;
+        steps.into_iter().collect()
     }
 
     // ---- helpers ----

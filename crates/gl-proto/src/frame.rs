@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CodecError, MAX_FRAME_SIZE, WIRE_VERSION, from_bytes, to_bytes};
+use crate::{CodecError, KeyBundle, MAX_FRAME_SIZE, Signed, WIRE_VERSION, from_bytes, to_bytes};
 
 /// Handshake data attached until the peer has answered on a new session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,40 @@ pub struct RatchetHeader {
     pub pn: u32,
     /// Message number in the current chain.
     pub n: u32,
+}
+
+/// What travels directly between two connected devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packet {
+    /// An encrypted message.
+    Frame(Frame),
+    /// The sender's current keys, exchanged on every connection.
+    Keys(Signed<KeyBundle>),
+}
+
+const PACKET_FRAME: u8 = 0;
+const PACKET_KEYS: u8 = 1;
+
+impl Packet {
+    /// Kind byte followed by the content.
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let (kind, body) = match self {
+            Self::Frame(frame) => (PACKET_FRAME, frame.encode()?),
+            Self::Keys(keys) => (PACKET_KEYS, to_bytes(keys)?),
+        };
+        let mut out = vec![kind];
+        out.extend(body);
+        Ok(out)
+    }
+
+    /// Inverse of [`Packet::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        match bytes.split_first() {
+            Some((&PACKET_FRAME, body)) => Ok(Self::Frame(Frame::decode(body)?)),
+            Some((&PACKET_KEYS, body)) => Ok(Self::Keys(from_bytes(body)?)),
+            _ => Err(CodecError::Malformed),
+        }
+    }
 }
 
 /// One encrypted message as it crosses the network.

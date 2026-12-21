@@ -1,0 +1,506 @@
+//! The interactive session.
+
+use std::{net::SocketAddr, path::PathBuf};
+
+use gl_core::{
+    Body, Contact, ContactId, ContactSource, Core, CoreError, Event, Group, GroupKey, GroupStatus,
+    KdfParams, Message, MessageKey, Status, Thread,
+};
+use tokio::sync::mpsc;
+
+use crate::terminal::{Input, clean};
+
+const HELP: &str = "\
+Type a message and press Enter to send it to the open conversation.
+
+  /card                      show your contact card, to give to others
+  /add <card>                add someone from their card
+  /contacts                  list contacts
+  /number <contact>          show the safety numbers to compare
+  /verify <contact>          the safety numbers match
+  /open <contact>            open a conversation
+  /history                   show the open conversation
+  /send <file>               send a file
+  /save <message> <file>     save a received file
+  /delete <message>          delete a message here
+  /timer <seconds|off>       make your messages disappear
+  /rename <contact> <name>   rename a contact
+  /remove <contact>          remove a contact and the conversation
+  /connect <contact> <ip:port>  connect directly, without discovery
+
+  /group <name>              create a group
+  /groups                    list groups
+  /invite <group> <contact>  invite a verified contact
+  /accept <group>            accept an invitation
+  /decline <group>           decline an invitation
+  /join <group>              open a group's conversation
+  /kick <group> <contact>    remove a member
+  /leave <group>             leave a group
+
+  /lock, /unlock             forget the keys, enter the passphrase again
+  /passphrase                change the passphrase
+  /wipe                      destroy all data
+  /help, /quit
+
+Contacts, groups and messages are given by the number shown in the lists.";
+
+const MIN_PASSPHRASE: usize = 8;
+
+struct Session {
+    core: Core,
+    input: Input,
+    open: Option<Thread>,
+    /// Message numbers shown to the user.
+    shown: Vec<MessageKey>,
+}
+
+pub async fn run(core: Core, mut events: mpsc::UnboundedReceiver<Event>) -> Result<(), CoreError> {
+    let mut session = Session {
+        core,
+        input: Input::start(),
+        open: None,
+        shown: Vec::new(),
+    };
+    if session.sign_in().await? {
+        println!("Type /help for the commands.");
+        session.input.request("", false);
+        loop {
+            tokio::select! {
+                line = session.input.line() => {
+                    let Some(line) = line else { break };
+                    match session.command(line.trim()).await {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(CoreError::Stopped) => return Err(CoreError::Stopped),
+                        Err(err) => println!("! {err}"),
+                    }
+                    session.input.request("", false);
+                }
+                Some(event) = events.recv() => session.show(event).await?,
+            }
+        }
+    }
+    session.core.shutdown().await;
+    Ok(())
+}
+
+impl Session {
+    /// Returns false if the user gave up.
+    async fn sign_in(&mut self) -> Result<bool, CoreError> {
+        if self.core.call(|e| e.has_identity()).await? {
+            loop {
+                let Some(pass) = self.input.ask("Passphrase: ", true).await else {
+                    return Ok(false);
+                };
+                match self.core.call(move |e| e.unlock(&pass)).await {
+                    Ok(()) => return Ok(true),
+                    Err(err) => println!("! {err}"),
+                }
+            }
+        }
+        println!("Welcome. Let's create your identity.");
+        loop {
+            let Some(name) = self.input.ask("Your name: ", false).await else {
+                return Ok(false);
+            };
+            let Some(pass) = self.new_passphrase().await else {
+                return Ok(false);
+            };
+            let create = move |e: &mut gl_core::Engine| {
+                e.create_identity(&name, &pass, KdfParams::default())
+            };
+            match self.core.call(create).await {
+                Ok(()) => return Ok(true),
+                Err(err) => println!("! {err}"),
+            }
+        }
+    }
+
+    async fn new_passphrase(&mut self) -> Option<String> {
+        loop {
+            let prompt = format!("New passphrase (at least {MIN_PASSPHRASE} characters): ");
+            let first = self.input.ask(&prompt, true).await?;
+            if first.chars().count() < MIN_PASSPHRASE {
+                println!("! too short");
+                continue;
+            }
+            if self.input.ask("Again: ", true).await? == first {
+                return Some(first);
+            }
+            println!("! they differ");
+        }
+    }
+
+    // ---- commands ----
+
+    /// Returns false to quit.
+    async fn command(&mut self, line: &str) -> Result<bool, CoreError> {
+        let Some(command) = line.strip_prefix('/') else {
+            if !line.is_empty() {
+                self.say(line).await?;
+            }
+            return Ok(true);
+        };
+        let (command, rest) = split(command);
+        let (first, second) = split(rest);
+        match command {
+            "help" => println!("{HELP}"),
+            "quit" | "exit" => return Ok(false),
+            "card" => println!("{}", self.core.call(|e| e.my_card()).await?),
+            "add" => {
+                let card = rest.to_owned();
+                let id = self.core.call(move |e| e.add_contact(&card)).await?;
+                let name = self.name(id).await?;
+                println!("Added {name}. They must add your card too.");
+            }
+            "contacts" => self.list_contacts().await?,
+            "number" => self.numbers(first).await?,
+            "verify" => {
+                let id = self.contact(first).await?.id;
+                self.core.call(move |e| e.set_verified(id, true)).await?;
+            }
+            "open" => {
+                let id = self.contact(first).await?.id;
+                self.enter(Thread::Contact(id)).await?;
+            }
+            "history" => {
+                let thread = self.thread()?;
+                self.enter(thread).await?;
+            }
+            "send" => {
+                let (thread, path) = (self.thread()?, PathBuf::from(rest));
+                self.core.call(move |e| e.send_file(thread, &path)).await?;
+            }
+            "save" => {
+                let key = self.message(first)?;
+                let data = self.core.call(move |e| e.read_attachment(key)).await?;
+                save(second, &data)?;
+                println!("Saved {} bytes to {second}", data.len());
+            }
+            "delete" => {
+                let key = self.message(first)?;
+                self.core.call(move |e| e.delete_messages(&[key])).await?;
+            }
+            "timer" => {
+                let Thread::Contact(id) = self.thread()? else {
+                    return Err(CoreError::NotAllowed("groups have no timer"));
+                };
+                let secs = match first {
+                    "off" => None,
+                    secs => Some(secs.parse().map_err(|_| CoreError::Invalid("number"))?),
+                };
+                self.core.call(move |e| e.set_disappear(id, secs)).await?;
+            }
+            "rename" => {
+                let (id, name) = (self.contact(first).await?.id, second.to_owned());
+                self.core.call(move |e| e.rename_contact(id, &name)).await?;
+            }
+            "remove" => {
+                let id = self.contact(first).await?.id;
+                self.core.call(move |e| e.delete_contact(id)).await?;
+                self.open = self.open.filter(|open| *open != Thread::Contact(id));
+            }
+            "connect" => {
+                let id = self.contact(first).await?.id;
+                let address: SocketAddr =
+                    second.parse().map_err(|_| CoreError::Invalid("address"))?;
+                self.core.add_address(id, address).await?;
+            }
+            "group" => {
+                let name = rest.to_owned();
+                self.core.call(move |e| e.create_group(&name)).await?;
+            }
+            "groups" => self.list_groups().await?,
+            "invite" | "kick" => {
+                let group = self.group(first).await?.0;
+                let id = self.contact(second).await?.id;
+                let invite = command == "invite";
+                self.core
+                    .call(move |e| {
+                        if invite {
+                            e.invite(group, id)
+                        } else {
+                            e.remove_member(group, id)
+                        }
+                    })
+                    .await?;
+            }
+            "accept" | "decline" => {
+                let group = self.group(first).await?.0;
+                let accept = command == "accept";
+                self.core
+                    .call(move |e| e.answer_invite(group, accept))
+                    .await?;
+            }
+            "join" => {
+                let group = self.group(first).await?.0;
+                self.enter(Thread::Group(group)).await?;
+            }
+            "leave" => {
+                let group = self.group(first).await?.0;
+                self.core.call(move |e| e.leave_group(group)).await?;
+            }
+            "lock" => {
+                self.open = None;
+                self.shown.clear();
+                self.core
+                    .call(|e| {
+                        e.lock();
+                        Ok(())
+                    })
+                    .await?;
+            }
+            "unlock" => {
+                if let Some(pass) = self.input.ask("Passphrase: ", true).await {
+                    self.core.call(move |e| e.unlock(&pass)).await?;
+                }
+            }
+            "passphrase" => {
+                let Some(old) = self.input.ask("Current passphrase: ", true).await else {
+                    return Ok(false);
+                };
+                let Some(new) = self.new_passphrase().await else {
+                    return Ok(false);
+                };
+                let params = KdfParams::default();
+                self.core
+                    .call(move |e| e.change_passphrase(&old, &new, params))
+                    .await?;
+                println!("Changed.");
+            }
+            "wipe" => {
+                let sure = "This destroys your identity and all messages. Type WIPE to confirm: ";
+                if self.input.ask(sure, false).await.as_deref() == Some("WIPE") {
+                    self.core.call(|e| e.wipe()).await?;
+                    return Ok(false);
+                }
+                println!("Nothing was changed.");
+            }
+            _ => println!("! unknown command, see /help"),
+        }
+        Ok(true)
+    }
+
+    async fn say(&mut self, text: &str) -> Result<(), CoreError> {
+        let (thread, text) = (self.thread()?, text.to_owned());
+        self.core.call(move |e| e.send_text(thread, &text)).await?;
+        Ok(())
+    }
+
+    // ---- looking things up ----
+
+    fn thread(&self) -> Result<Thread, CoreError> {
+        self.open
+            .ok_or(CoreError::NotAllowed("open a conversation first (/open)"))
+    }
+
+    async fn contacts(&self) -> Result<Vec<Contact>, CoreError> {
+        self.core.call(|e| e.contacts()).await
+    }
+
+    async fn contact(&self, number: &str) -> Result<Contact, CoreError> {
+        pick(self.contacts().await?, number, "contact number")
+    }
+
+    async fn group(&self, number: &str) -> Result<(GroupKey, Group), CoreError> {
+        let groups = self.core.call(|e| e.groups()).await?;
+        pick(groups, number, "group number")
+    }
+
+    fn message(&self, number: &str) -> Result<MessageKey, CoreError> {
+        pick(self.shown.clone(), number, "message number")
+    }
+
+    async fn name(&self, id: ContactId) -> Result<String, CoreError> {
+        let contact = self.core.call(move |e| e.contact(id)).await?;
+        Ok(clean(&contact.info.name))
+    }
+
+    async fn thread_name(&self, thread: Thread) -> Result<String, CoreError> {
+        match thread {
+            Thread::Contact(id) => self.name(id).await,
+            Thread::Group(key) => {
+                let groups = self.core.call(|e| e.groups()).await?;
+                let group = groups.iter().find(|(k, _)| *k == key);
+                Ok(group.map_or_else(|| "?".into(), |(_, g)| group_name(g)))
+            }
+        }
+    }
+
+    // ---- showing things ----
+
+    async fn list_contacts(&self) -> Result<(), CoreError> {
+        let contacts = self.contacts().await?;
+        if contacts.is_empty() {
+            println!("No contacts yet. Swap cards with someone: /card and /add");
+        }
+        for (i, contact) in contacts.iter().enumerate() {
+            let id = contact.id;
+            let (online, unread) = self
+                .core
+                .call(move |e| Ok((e.is_online(id), e.unread(Thread::Contact(id))?)))
+                .await?;
+            let mut notes = vec![if online { "online" } else { "offline" }.to_owned()];
+            if !contact.info.verified {
+                notes.push("not verified".into());
+            }
+            if contact.info.source == ContactSource::Group {
+                notes = vec!["known from a group".into()];
+            }
+            if unread > 0 {
+                notes.push(format!("{unread} unread"));
+            }
+            let name = clean(&contact.info.name);
+            println!("{:3}. {name} ({})", i + 1, notes.join(", "));
+        }
+        Ok(())
+    }
+
+    async fn list_groups(&self) -> Result<(), CoreError> {
+        let groups = self.core.call(|e| e.groups()).await?;
+        if groups.is_empty() {
+            println!("No groups yet.");
+        }
+        for (i, (_, group)) in groups.iter().enumerate() {
+            let body = group.roster.peek()?;
+            let members: Vec<_> = body.members.iter().map(|m| clean(&m.name)).collect();
+            let status = match group.status {
+                GroupStatus::Invited => "invitation, /accept or /decline",
+                GroupStatus::Active => "member",
+                GroupStatus::Left => "left",
+                GroupStatus::Removed => "removed",
+            };
+            let name = group_name(group);
+            println!("{:3}. {name} ({status}): {}", i + 1, members.join(", "));
+        }
+        Ok(())
+    }
+
+    async fn numbers(&self, number: &str) -> Result<(), CoreError> {
+        let contact = self.contact(number).await?;
+        let mine = self.core.call(|e| e.my_safety_number()).await?;
+        println!("Yours:   {mine}");
+        println!("Theirs:  {}", contact.keys.safety_number());
+        println!("Compare both in person or on a call, then /verify {number}");
+        Ok(())
+    }
+
+    /// Open a conversation and show its latest messages.
+    async fn enter(&mut self, thread: Thread) -> Result<(), CoreError> {
+        let messages = self
+            .core
+            .call(move |e| {
+                e.mark_read(thread)?;
+                e.messages(thread, None, 30)
+            })
+            .await?;
+        self.open = Some(thread);
+        println!("--- {} ---", self.thread_name(thread).await?);
+        for message in messages {
+            self.print(&message).await?;
+        }
+        Ok(())
+    }
+
+    async fn print(&mut self, message: &Message) -> Result<(), CoreError> {
+        let position = self.shown.iter().position(|key| *key == message.key);
+        let number = position.unwrap_or_else(|| {
+            self.shown.push(message.key);
+            self.shown.len() - 1
+        }) + 1;
+        let author = match message.author {
+            Some(id) => self.name(id).await?,
+            None => "me".into(),
+        };
+        let content = match &message.body {
+            Body::Text(text) => clean(text),
+            Body::Media(info) => {
+                let done = message.status != Status::Receiving;
+                let hint = if done && message.author.is_some() {
+                    format!(", /save {number} <file>")
+                } else {
+                    String::new()
+                };
+                let name = clean(&info.filename);
+                format!("[file {name}, {} bytes{hint}]", info.size)
+            }
+        };
+        let status = match (message.status, message.thread) {
+            (Status::Sending, _) => " (waiting)",
+            (Status::Delivered, _) => " ✓",
+            (Status::Receiving, _) => " (receiving)",
+            _ => "",
+        };
+        println!("[{number}] {author}: {content}{status}");
+        Ok(())
+    }
+
+    async fn show(&mut self, event: Event) -> Result<(), CoreError> {
+        match self.describe(event).await {
+            // Locked or deleted in the meantime.
+            Err(CoreError::Stopped) => Err(CoreError::Stopped),
+            _ => Ok(()),
+        }
+    }
+
+    async fn describe(&mut self, event: Event) -> Result<(), CoreError> {
+        match event {
+            Event::Message(thread, key) => {
+                let message = self.core.call(move |e| e.message(key)).await?;
+                if self.open == Some(thread) {
+                    self.core.call(move |e| e.mark_read(thread)).await?;
+                    self.print(&message).await?;
+                } else if message.author.is_some() {
+                    println!("* new message in {}", self.thread_name(thread).await?);
+                }
+            }
+            Event::MessageChanged(key) => {
+                let message = self.core.call(move |e| e.message(key)).await?;
+                let number = self.shown.iter().position(|k| *k == key);
+                if let Some(number) = number.filter(|_| message.delivered_to > 0) {
+                    println!("* [{}] delivered to {}", number + 1, message.delivered_to);
+                }
+            }
+            Event::Presence(id, online) => {
+                let state = if online { "online" } else { "offline" };
+                println!("* {} is {state}", self.name(id).await?);
+            }
+            Event::GroupChanged(key) => {
+                let name = self.thread_name(Thread::Group(key)).await?;
+                println!("* group {name} changed, see /groups");
+            }
+            Event::Locked => println!("* locked, /unlock to continue"),
+            Event::Unlocked => println!("* unlocked"),
+            Event::Wiped => println!("* all data is gone"),
+            Event::MessagesDeleted | Event::ContactChanged(_) => {}
+        }
+        Ok(())
+    }
+}
+
+fn split(text: &str) -> (&str, &str) {
+    let (first, rest) = text.split_once(' ').unwrap_or((text, ""));
+    (first, rest.trim())
+}
+
+fn pick<T>(items: Vec<T>, number: &str, what: &'static str) -> Result<T, CoreError> {
+    let index = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+    let item = index.and_then(|i| items.into_iter().nth(i));
+    item.ok_or(CoreError::Invalid(what))
+}
+
+fn group_name(group: &Group) -> String {
+    let body = group.roster.peek();
+    body.map_or_else(|_| "?".into(), |body| clean(&body.name))
+}
+
+/// Never overwrites anything.
+fn save(path: &str, data: &[u8]) -> Result<(), CoreError> {
+    use std::io::Write;
+    if path.is_empty() {
+        return Err(CoreError::Invalid("file name"));
+    }
+    std::fs::File::create_new(path)
+        .and_then(|mut file| file.write_all(data))
+        .map_err(|err| CoreError::Store(err.into()))
+}

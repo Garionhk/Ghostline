@@ -6,6 +6,7 @@
 
 mod atrest;
 mod card;
+mod channel;
 mod discovery;
 mod error;
 mod identity;
@@ -17,7 +18,8 @@ mod roster;
 mod session;
 
 pub use atrest::{AtRestKeys, Purpose};
-pub use card::Card;
+pub use card::{Card, valid_name};
+pub use channel::{ChannelKey, Handshake, Opener, Sealer};
 pub use discovery::{DISCOVERY_PERIOD_SECS, DiscoveryKey};
 pub use error::CryptoError;
 pub use identity::{Fingerprint, Identity, PeerKeys};

@@ -9,6 +9,10 @@ CREATE TABLE keystore (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     blob  BLOB NOT NULL
 );
+CREATE TABLE settings (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    data  BLOB NOT NULL                     -- encrypted
+);
 CREATE TABLE contacts (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     data  BLOB NOT NULL                     -- encrypted
@@ -57,14 +61,18 @@ CREATE TABLE tombstones (
 ) WITHOUT ROWID;
 CREATE TABLE outbox (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    contact     INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+    contact     INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, -- next hop
+    recipient   INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
     message     INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    ack         BLOB NOT NULL,              -- random id the next hop confirms
+    urgent      INTEGER NOT NULL,           -- a confirmation: goes first
     attempts    INTEGER NOT NULL DEFAULT 0,
     next_retry  INTEGER NOT NULL,
     data        BLOB NOT NULL               -- encrypted
 );
 CREATE INDEX outbox_by_contact ON outbox (contact, id);
 CREATE INDEX outbox_by_message ON outbox (message);
+CREATE INDEX outbox_by_recipient ON outbox (recipient, ack);
 -- Frames that arrived while locked; still encrypted by their sender.
 CREATE TABLE pending (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,

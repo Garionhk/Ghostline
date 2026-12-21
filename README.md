@@ -16,8 +16,8 @@ not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 | 0 | Workspace, crate skeletons, Tauri shell, CI | ✅ |
 | 1 | `gl-crypto` + `gl-proto` + [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | ✅ |
 | 2 | `gl-store` (encrypted SQLite storage, attachments, wipe) + [`docs/STORAGE.md`](docs/STORAGE.md) | ✅ |
-| 3 | LAN transport + core pipeline + `ghostline-cli` | ⏳ next |
-| 4 | Tor transport | |
+| 3 | LAN transport + core pipeline + `ghostline-cli` | ✅ |
+| 4 | Tor transport | ⏳ next |
 | 5 | Desktop UI | |
 | 6 | Packaging for Windows / macOS / Linux | |
 
@@ -28,8 +28,8 @@ crates/
   gl-crypto   identity, key store, ratchet, padding, rosters (pure, no I/O)
   gl-proto    wire types + binary encoding
   gl-store    SQLite storage, attachments, secure delete
-  gl-net      LAN (WebSocket + mDNS), Tor, outbox
-  gl-core     UI-agnostic controller: Command API + Event stream
+  gl-net      encrypted connections (Noise), LAN discovery (mDNS), Tor
+  gl-core     UI-agnostic engine: sending, receiving, groups, locking
   gl-cli      ghostline-cli, a headless peer for testing
   gl-app      ghostline, the Tauri 2 desktop app (UI in crates/gl-app/ui)
 assets/       fonts, i18n catalogs
@@ -46,11 +46,25 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
 
 ```
 cargo test                    # core crates (gl-app is not a default member)
-cargo run -p gl-cli -- info   # headless peer
+cargo run -p gl-cli           # Ghostline in the terminal
 cargo run -p gl-app           # desktop app
 ```
 
-Set `GHOSTLINE_DATA_DIR` to run several instances with separate data folders.
+Set `GHOSTLINE_DATA_DIR` or pass `--data-dir` to run several instances with separate
+data folders.
+
+## Try it on two computers
+
+1. Build with `cargo build --release -p gl-cli` and copy
+   `target/release/ghostline-cli` (`.exe` on Windows) to both computers.
+2. Start it on both, on the same network. Choose a name and a passphrase. If the
+   firewall asks, allow access on private networks.
+3. On each, run `/card` and send the text to the other computer. There, run
+   `/add <text>`.
+4. Both show "is online" within a few seconds. `/open 1`, then type.
+
+If they do not find each other, one side can run `/connect 1 <ip>:<port>` with the
+address of the other computer and the port it printed at the start.
 
 ## License
 

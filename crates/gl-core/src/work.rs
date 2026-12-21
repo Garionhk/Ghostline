@@ -1,0 +1,484 @@
+//! Changes made inside one storage transaction: queueing messages and
+//! processing received ones.
+
+use std::{collections::HashMap, io::Read};
+
+use gl_crypto::{CryptoError, Identity, PeerKeys, random};
+use gl_proto::{Content, Envelope, Frame, KeyBundle, MsgId, Packet, Signed};
+use gl_store::{
+    Body, ChunkOutcome, ContactId, Known, MessageKey, NewMessage, NewOutboxEntry, OutboxItem,
+    PendingFrame, Status, Store, StoreError, Thread,
+};
+use tracing::debug;
+
+use crate::{CoreError, Event, engine::is_direct, groups::Room};
+
+/// Seconds between unasked key announcements to the same person.
+const ANNOUNCE_EVERY_SECS: u64 = 60;
+/// Once the admin has a relayed message, wait this long for the recipient's
+/// own confirmation before trying again.
+const RELAYED_RETRY_SECS: u64 = 6 * 3600;
+/// Most bytes an admin holds for a member who is away.
+const MAX_FORWARD_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) struct Work<'a> {
+    pub(crate) store: &'a mut Store,
+    pub(crate) me: &'a Identity,
+    pub(crate) now: u64,
+    pub(crate) events: &'a mut Vec<Event>,
+    pub(crate) announced: &'a mut HashMap<ContactId, u64>,
+}
+
+impl Work<'_> {
+    // ---- sending ----
+
+    pub(crate) fn envelope(&self, content: Content) -> Envelope {
+        Envelope {
+            id: random(),
+            ts: self.now,
+            ttl: None,
+            group: None,
+            content,
+        }
+    }
+
+    /// Queue an envelope. Group traffic takes the group's route.
+    pub(crate) fn post(
+        &mut self,
+        to: ContactId,
+        room: Option<&Room>,
+        message: Option<MessageKey>,
+        envelope: &Envelope,
+    ) -> Result<(), CoreError> {
+        let item = OutboxItem::Envelope(envelope.encode()?);
+        let contact = self.next_hop(to, room)?;
+        let ack = if contact == to { envelope.id } else { random() };
+        self.queue(contact, to, message, ack, item)
+    }
+
+    fn queue(
+        &mut self,
+        contact: ContactId,
+        recipient: ContactId,
+        message: Option<MessageKey>,
+        ack: MsgId,
+        item: OutboxItem,
+    ) -> Result<(), CoreError> {
+        let new = NewOutboxEntry {
+            contact,
+            recipient,
+            message,
+            ack,
+            urgent: contact == recipient && is_receipt(&item),
+            item,
+        };
+        self.store.enqueue(&new, self.now)?;
+        Ok(())
+    }
+
+    /// Members reach each other only through the admin.
+    fn next_hop(&self, to: ContactId, room: Option<&Room>) -> Result<ContactId, CoreError> {
+        let Some(room) = room.filter(|room| !room.is_admin(self.me)) else {
+            return Ok(to);
+        };
+        let admin = self.store.contact_by_key(&room.body.admin)?;
+        Ok(admin.ok_or(StoreError::NotFound)?.id)
+    }
+
+    fn confirm(&mut self, to: ContactId, room: Option<&Room>, id: MsgId) -> Result<(), CoreError> {
+        let mut envelope = self.envelope(Content::Receipt(id));
+        envelope.group = room.map(|room| room.body.group);
+        self.post(to, room, None, &envelope)
+    }
+
+    /// Recipients of a message of ours, and the group it goes through.
+    fn audience(&self, thread: Thread) -> Result<(Vec<ContactId>, Option<Room>), CoreError> {
+        match thread {
+            Thread::Contact(id) => Ok((vec![id], None)),
+            Thread::Group(key) => {
+                let room = self.active_room(key)?;
+                if !room.has(&self.me.keys().bundle().verify_key) {
+                    return Err(CoreError::NotAllowed(
+                        "the admin has not confirmed your membership yet",
+                    ));
+                }
+                Ok((self.other_members(&room.body)?, Some(room)))
+            }
+        }
+    }
+
+    pub(crate) fn send_text(
+        &mut self,
+        new: &NewMessage,
+        text: &str,
+    ) -> Result<MessageKey, CoreError> {
+        let (audience, room) = self.audience(new.thread)?;
+        let key = self.store.add_message(new)?.ok_or(StoreError::NotFound)?;
+        self.announce(
+            new,
+            key,
+            &audience,
+            room.as_ref(),
+            Content::Text(text.into()),
+        )?;
+        Ok(key)
+    }
+
+    pub(crate) fn send_file(
+        &mut self,
+        new: NewMessage,
+        source: &mut dyn Read,
+    ) -> Result<MessageKey, CoreError> {
+        let (audience, room) = self.audience(new.thread)?;
+        let (key, info) = self.store.add_attachment(new.clone(), source)?;
+        let chunks = info.chunks();
+        self.announce(&new, key, &audience, room.as_ref(), Content::Media(info))?;
+        for to in audience {
+            let hop = self.next_hop(to, room.as_ref())?;
+            for index in 0..chunks {
+                self.queue(hop, to, Some(key), random(), OutboxItem::Chunk { index })?;
+            }
+        }
+        Ok(key)
+    }
+
+    fn announce(
+        &mut self,
+        new: &NewMessage,
+        key: MessageKey,
+        audience: &[ContactId],
+        room: Option<&Room>,
+        content: Content,
+    ) -> Result<(), CoreError> {
+        let envelope = Envelope {
+            id: new.msg_id,
+            ts: new.ts,
+            ttl: new.ttl,
+            group: room.map(|room| room.body.group),
+            content,
+        };
+        for to in audience {
+            self.post(*to, room, Some(key), &envelope)?;
+        }
+        self.events.push(Event::Message(new.thread, key));
+        Ok(())
+    }
+
+    /// Send our current keys, which also gives the peer a working session.
+    pub(crate) fn send_keys(
+        &mut self,
+        to: ContactId,
+        room: Option<&Room>,
+    ) -> Result<(), CoreError> {
+        let mut envelope = self.envelope(Content::KeyUpdate(self.me.bundle()?));
+        envelope.group = room.map(|room| room.body.group);
+        self.post(to, room, None, &envelope)
+    }
+
+    // ---- receiving ----
+
+    /// Process a packet from a connected contact. What they get wrong is
+    /// ignored; an error means we could not store something.
+    pub(crate) fn receive(&mut self, from: ContactId, packet: &[u8]) -> Result<(), CoreError> {
+        match Packet::decode(packet) {
+            Ok(Packet::Frame(frame)) => self.open(from, &frame, None),
+            Ok(Packet::Keys(bundle)) => self.key_update(from, bundle),
+            Err(err) => {
+                debug!("ignored a packet: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Process a packet that waited while we were locked.
+    pub(crate) fn receive_pending(&mut self, pending: &PendingFrame) -> Result<(), CoreError> {
+        self.store.remove_pending(pending)?;
+        let author = match Packet::decode(&pending.bytes) {
+            Ok(Packet::Frame(frame)) => frame.from,
+            Ok(Packet::Keys(bundle)) => match PeerKeys::verify(&bundle) {
+                Ok(keys) => keys.bundle().verify_key,
+                Err(_) => return Ok(()),
+            },
+            Err(_) => return Ok(()),
+        };
+        let contact = self.store.contact_by_key(&author)?;
+        match contact.filter(|c| is_direct(c)).map(|c| c.id) {
+            Some(id) => self.receive(id, &pending.bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// Decrypt a frame and act on it. `via` is set if the group's admin passed
+    /// it on.
+    fn open(
+        &mut self,
+        author: ContactId,
+        frame: &Frame,
+        via: Option<&Room>,
+    ) -> Result<(), CoreError> {
+        let me = self.me;
+        let plain = self.store.with_sessions(author, |sessions, peer| {
+            sessions.decrypt(me, peer, frame).map_err(CoreError::from)
+        });
+        let plain = match plain {
+            Ok(plain) => plain,
+            Err(CoreError::Crypto(err)) => {
+                debug!("could not decrypt a message: {err}");
+                if matches!(
+                    err,
+                    CryptoError::UnknownSession | CryptoError::UnknownPrekey(_)
+                ) {
+                    self.repair(author, via)?;
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        match Envelope::decode(&plain) {
+            Ok(envelope) => self.handle(author, envelope, via),
+            Err(err) => {
+                debug!("ignored a message: {err}");
+                Ok(())
+            }
+        }
+    }
+
+    /// The author used keys we no longer have. Give them ours; they will send
+    /// what we did not confirm again.
+    fn repair(&mut self, author: ContactId, via: Option<&Room>) -> Result<(), CoreError> {
+        let last = self.announced.get(&author).copied().unwrap_or(0);
+        if self.now >= last.saturating_add(ANNOUNCE_EVERY_SECS) {
+            self.announced.insert(author, self.now);
+            self.send_keys(author, via)?;
+        }
+        Ok(())
+    }
+
+    fn handle(
+        &mut self,
+        author: ContactId,
+        envelope: Envelope,
+        via: Option<&Room>,
+    ) -> Result<(), CoreError> {
+        if via.is_some_and(|room| envelope.group != Some(room.body.group)) {
+            return Ok(());
+        }
+        // Group messages count only between current members.
+        let room = match envelope.group {
+            Some(group) => match self.room_with(&group, author)? {
+                Some(room) => Some(room),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let id = envelope.id;
+        let room = room.as_ref();
+        match envelope.content {
+            Content::Text(_) | Content::Media(_) | Content::Chunk { .. } => {
+                return self.message(author, envelope, room);
+            }
+            Content::Receipt(id) => return self.receipt(author, room, via.is_some(), id),
+            Content::KeyUpdate(bundle) => self.key_update(author, bundle)?,
+            // Everything else is between the admin and one member directly.
+            _ if room.is_some() => return Ok(()),
+            Content::GroupInvite(roster) => self.on_invite(author, roster)?,
+            Content::GroupRoster(roster) => self.on_roster(author, roster)?,
+            Content::GroupAccept(group) => self.on_accept(author, &group)?,
+            Content::GroupDecline(group) => self.on_decline(author, &group)?,
+            Content::GroupLeave(group) => self.on_leave(author, &group)?,
+            Content::GroupRelay { group, to, frame } => {
+                if !self.relay(author, &group, &to, frame)? {
+                    return Ok(());
+                }
+            }
+            Content::GroupForward { group, frame } => self.on_forward(author, &group, &frame)?,
+        }
+        self.confirm(author, room, id)
+    }
+
+    fn message(
+        &mut self,
+        author: ContactId,
+        envelope: Envelope,
+        room: Option<&Room>,
+    ) -> Result<(), CoreError> {
+        let thread = room.map_or(Thread::Contact(author), |room| Thread::Group(room.key));
+        let id = envelope.id;
+        let new = |body| NewMessage {
+            msg_id: id,
+            thread,
+            author: Some(author),
+            // A clock that runs ahead must not pin a message to the end.
+            ts: envelope.ts.min(self.now),
+            now: self.now,
+            ttl: envelope.ttl,
+            body,
+        };
+        match envelope.content {
+            Content::Text(text) => {
+                if let Some(key) = self.store.add_message(&new(Body::Text(text)))? {
+                    self.events.push(Event::Message(thread, key));
+                }
+                self.confirm(author, room, id)
+            }
+            Content::Media(info) => {
+                let added = self.store.add_message(&new(Body::Media(info)))?;
+                let known = self.store.known(thread, author, &id)?;
+                // An attachment is confirmed once it is complete.
+                if known == Known::Stored(Status::Receiving) {
+                    return Ok(());
+                }
+                if let Some(key) = added {
+                    self.events.push(Event::Message(thread, key));
+                }
+                self.confirm(author, room, id)
+            }
+            Content::Chunk {
+                parent,
+                index,
+                data,
+            } => {
+                let outcome = self
+                    .store
+                    .add_chunk(thread, author, &parent, index, &data)?;
+                match outcome {
+                    ChunkOutcome::Pending => self.confirm(author, room, id),
+                    ChunkOutcome::Complete(key) => {
+                        self.events.push(Event::Message(thread, key));
+                        self.confirm(author, room, parent)
+                    }
+                    ChunkOutcome::Mismatch(key) => {
+                        // The sender's own copy is wrong; asking again is
+                        // pointless.
+                        self.store.delete_messages(&[key])?;
+                        self.confirm(author, room, parent)
+                    }
+                    ChunkOutcome::Unexpected => match self.store.known(thread, author, &parent)? {
+                        // The announcement will come first next time.
+                        Known::New | Known::Stored(Status::Receiving) => Ok(()),
+                        Known::Stored(_) | Known::Deleted => self.confirm(author, room, parent),
+                    },
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn receipt(
+        &mut self,
+        from: ContactId,
+        room: Option<&Room>,
+        relayed: bool,
+        id: MsgId,
+    ) -> Result<(), CoreError> {
+        if relayed {
+            self.store.dequeue_received(from, &id)?;
+        } else {
+            for entry in self.store.awaiting(from, &id)? {
+                if entry.new.recipient == from || is_receipt(&entry.new.item) {
+                    self.store.dequeue(entry.id)?;
+                } else {
+                    // The admin has it. Keep our copy until the recipient does.
+                    self.store.defer(entry.id, self.now + RELAYED_RETRY_SECS)?;
+                }
+            }
+        }
+        let thread = room.map_or(Thread::Contact(from), |room| Thread::Group(room.key));
+        if let Some(key) = self.store.add_receipt(thread, from, &id)? {
+            self.events.push(Event::MessageChanged(key));
+        }
+        Ok(())
+    }
+
+    fn key_update(
+        &mut self,
+        author: ContactId,
+        bundle: Signed<KeyBundle>,
+    ) -> Result<(), CoreError> {
+        let Ok(keys) = PeerKeys::verify(&bundle) else {
+            return Ok(());
+        };
+        self.update_keys(author, &keys, bundle)
+    }
+
+    /// Store newer keys of the same person.
+    pub(crate) fn update_keys(
+        &mut self,
+        id: ContactId,
+        keys: &PeerKeys,
+        bundle: Signed<KeyBundle>,
+    ) -> Result<(), CoreError> {
+        let contact = self.store.contact(id)?;
+        let newer = keys.bundle().prekey_id > contact.keys.bundle().prekey_id;
+        if newer && contact.keys.same_identity(keys) {
+            let mut info = contact.info.clone();
+            info.bundle = bundle;
+            self.store.update_contact(id, info)?;
+            // What we sent with the old keys may have been unreadable.
+            self.store.retry_now(id, self.now)?;
+            self.refresh_rosters(keys)?;
+        }
+        Ok(())
+    }
+
+    // ---- passing on group traffic ----
+
+    /// As admin: queue a member's frame for another member. Returns whether to
+    /// confirm it; if we have no room, the sender has to keep it.
+    fn relay(
+        &mut self,
+        from: ContactId,
+        group: &[u8; 16],
+        to: &[u8; 32],
+        frame: Vec<u8>,
+    ) -> Result<bool, CoreError> {
+        let room = self.room_with(group, from)?;
+        let Some(room) = room.filter(|room| room.is_admin(self.me) && room.has(to)) else {
+            return Ok(true);
+        };
+        let to = match self.store.contact_by_key(to)? {
+            Some(contact) if contact.id != from => contact.id,
+            _ => return Ok(true),
+        };
+        if self.store.queued_bytes(to)? > MAX_FORWARD_BYTES {
+            return Ok(false);
+        }
+        let forward = self.envelope(Content::GroupForward {
+            group: room.body.group,
+            frame,
+        });
+        self.post(to, None, None, &forward)?;
+        Ok(true)
+    }
+
+    /// As member: open a frame the admin passed on.
+    fn on_forward(
+        &mut self,
+        admin: ContactId,
+        group: &[u8; 16],
+        frame: &[u8],
+    ) -> Result<(), CoreError> {
+        let Some(room) = self.room_with(group, admin)? else {
+            return Ok(());
+        };
+        let admin_key = self.store.contact(admin)?.keys.bundle().verify_key;
+        let Ok(frame) = Frame::decode(frame) else {
+            return Ok(());
+        };
+        if room.body.admin != admin_key || !room.has(&frame.from) || frame.from == admin_key {
+            return Ok(());
+        }
+        let Some(author) = self.store.contact_by_key(&frame.from)?.map(|c| c.id) else {
+            return Ok(());
+        };
+        self.open(author, &frame, Some(&room))
+    }
+}
+
+fn is_receipt(item: &OutboxItem) -> bool {
+    let OutboxItem::Envelope(bytes) = item else {
+        return false;
+    };
+    let envelope = Envelope::decode(bytes);
+    envelope.is_ok_and(|e| matches!(e.content, Content::Receipt(_)))
+}

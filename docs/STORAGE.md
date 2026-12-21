@@ -28,8 +28,9 @@ membership, file names, file contents, the sending queue, and encryption session
   length, its random id, and when it will disappear;
 - the size of each attachment, and how busy the sending queue is;
 - the database layout, which identifies the file as Ghostline's;
-- frames that arrived while the app was locked. Their content is still encrypted,
-  but each names its sender's public key until the app is unlocked.
+- messages that arrived while the app was locked. Their content is still encrypted,
+  but each names its sender's public key until the app is unlocked. Only contacts
+  who were already connected can leave any.
 
 Hiding these too would take whole-database encryption (SQLCipher, phase 7).
 
@@ -49,8 +50,8 @@ transfer continues after a restart. When all have arrived, the SHA-256 is checke
 on a mismatch the whole file has to be sent again. Our own attachments are copied
 into the store, so nothing depends on the original file.
 
-A chunk that arrives before its announcement is refused. Phase 3 must therefore
-have the sender repeat chunks the receiver is missing.
+A chunk that arrives before its announcement is refused and not confirmed, so the
+sender repeats it.
 
 ## Deletion
 

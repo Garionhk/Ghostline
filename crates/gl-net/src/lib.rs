@@ -1,41 +1,12 @@
-//! Ghostline networking.
+//! Ghostline networking: encrypted connections to contacts.
 //!
-//! Phase 3 adds the LAN transport (WebSocket + mDNS) and the outbox drainer;
-//! phase 4 adds the Tor transport behind a `TorBackend` trait.
+//! [`Network`] listens, finds contacts on the LAN, keeps connections to them
+//! open and reports [`NetEvent`]s. It does not understand the frames it
+//! carries. Phase 4 adds Tor as another way to reach the same listener.
 #![forbid(unsafe_code)]
 
-/// Which transports the user has enabled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TransportMode {
-    /// LAN only (mDNS discovery + direct WebSocket).
-    Lan,
-    /// Internet only (Tor onion service).
-    Internet,
-    /// Both; LAN is preferred when a peer is discovered locally.
-    #[default]
-    Both,
-}
+mod discovery;
+mod link;
+mod network;
 
-impl TransportMode {
-    /// Whether LAN discovery/advertising should run.
-    pub fn lan(self) -> bool {
-        matches!(self, Self::Lan | Self::Both)
-    }
-
-    /// Whether the Tor transport should run.
-    pub fn internet(self) -> bool {
-        matches!(self, Self::Internet | Self::Both)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_mode_enables_both() {
-        let m = TransportMode::default();
-        assert!(m.lan() && m.internet());
-        assert!(!TransportMode::Lan.internet());
-    }
-}
+pub use network::{NetConfig, NetEvent, NetIdentity, Network};

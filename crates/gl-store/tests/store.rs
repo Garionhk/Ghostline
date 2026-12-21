@@ -367,7 +367,10 @@ fn duplicates_are_ignored_even_after_deletion() {
     let new = text(Thread::Contact(bob), Some(bob), "once");
     let key = store.add_message(&new).unwrap().unwrap();
     assert_eq!(store.add_message(&new).unwrap(), None);
+    let known = |s: &Store| s.known(new.thread, bob, &new.msg_id).unwrap();
+    assert_eq!(known(&store), Known::Stored(Status::Received));
     store.delete_messages(&[key]).unwrap();
+    assert_eq!(known(&store), Known::Deleted);
     assert_eq!(store.add_message(&new).unwrap(), None);
 
     // Someone else reusing the id cannot block Bob's message, or vice versa.
@@ -387,20 +390,20 @@ fn receipts() {
     let [bob, eve] = ids.map(|i| store.add_contact(contact(&i)).unwrap());
     let new = text(Thread::Contact(bob), None, "hi");
     let key = store.add_message(&new).unwrap().unwrap();
-    let item = OutboxItem::Envelope(b"e".to_vec());
-    store.enqueue(bob, Some(key), &item, NOW).unwrap();
+    store.enqueue(&entry(bob, Some(key), 1), NOW).unwrap();
 
     // Only the recipient can confirm.
     for thread in [Thread::Contact(eve), Thread::Contact(bob)] {
         assert_eq!(store.add_receipt(thread, eve, &new.msg_id).unwrap(), None);
     }
-    assert_eq!(store.due(bob, NOW, 9).unwrap().len(), 1);
+    assert_eq!(store.due(bob, false, NOW, 9).unwrap().len(), 1);
     for _ in 0..2 {
         let confirmed = store.add_receipt(Thread::Contact(bob), bob, &new.msg_id);
         assert_eq!(confirmed.unwrap(), Some(key));
     }
-    assert!(store.due(bob, NOW, 9).unwrap().is_empty());
+    assert!(store.due(bob, false, NOW, 9).unwrap().is_empty());
     store.set_status(key, Status::Failed).unwrap(); // too late
+    assert!(!store.mark_sent(key).unwrap());
     let message = store.message(key).unwrap();
     assert_eq!(
         (message.status, message.delivered_to),
@@ -442,35 +445,83 @@ fn groups_and_their_receipts() {
     assert_eq!(texts(&store, Thread::Contact(bob)), ["private"]);
 }
 
+fn entry(to: ContactId, message: Option<MessageKey>, n: u8) -> NewOutboxEntry {
+    NewOutboxEntry {
+        contact: to,
+        recipient: to,
+        message,
+        ack: [n; 16],
+        urgent: false,
+        item: OutboxItem::Envelope(vec![n]),
+    }
+}
+
 #[test]
 fn outbox_keeps_order_and_waits() {
     let setup = Setup::new();
     let mut store = setup.open();
-    let bob = Identity::generate("Bob");
-    let bob = store.add_contact(contact(&bob)).unwrap();
+    let ids = ["Bob", "Admin"].map(Identity::generate);
+    let [bob, admin] = ids.map(|i| store.add_contact(contact(&i)).unwrap());
     let new = text(Thread::Contact(bob), None, "m");
     let message = store.add_message(&new).unwrap().unwrap();
-    let item = |n: u8| OutboxItem::Frame(vec![n]);
-    let first = store.enqueue(bob, None, &item(1), NOW).unwrap();
-    store.enqueue(bob, Some(message), &item(2), NOW).unwrap();
-    store.enqueue(bob, None, &item(3), NOW + 5).unwrap();
+    let first = store.enqueue(&entry(bob, None, 1), NOW).unwrap();
+    store.enqueue(&entry(bob, Some(message), 2), NOW).unwrap();
+    store.enqueue(&entry(bob, None, 3), NOW + 5).unwrap();
     let due = |s: &Store, now| -> Vec<_> {
-        let entries = s.due(bob, now, 9).unwrap();
-        entries.into_iter().map(|e| (e.item, e.attempts)).collect()
+        let entries = s.due(bob, false, now, 9).unwrap();
+        entries.iter().map(|e| (e.new.ack[0], e.attempts)).collect()
     };
-    assert_eq!(due(&store, NOW), [(item(1), 0), (item(2), 0)]);
+    assert_eq!(due(&store, NOW), [(1, 0), (2, 0)]);
+    assert_eq!(store.in_flight(bob, NOW).unwrap(), 0);
     store.defer(first, NOW + 60).unwrap();
-    assert_eq!(due(&store, NOW), [(item(2), 0)]);
-    assert_eq!(due(&store, NOW + 60)[0], (item(1), 1));
+    assert_eq!(store.in_flight(bob, NOW).unwrap(), 1);
+    assert_eq!(due(&store, NOW), [(2, 0)]);
+    assert_eq!(due(&store, NOW + 60)[0], (1, 1));
 
     // Deleting an unsent message stops it from being sent.
     store.delete_messages(&[message]).unwrap();
-    assert!(store.due_contacts(NOW).unwrap().is_empty());
-    store.retry_now(Some(bob)).unwrap();
-    assert_eq!(store.due_contacts(NOW).unwrap(), [bob]);
-    assert_eq!(due(&store, NOW), [(item(1), 0), (item(3), 0)]);
+    assert!(due(&store, NOW).is_empty());
+    store.retry_now(bob, NOW).unwrap();
+    assert_eq!(due(&store, NOW), [(1, 0), (3, 0)]);
+    // Entries put aside for long stay aside.
+    store.defer(first, NOW + 9999).unwrap();
+    store.retry_now(bob, NOW).unwrap();
+    assert_eq!(due(&store, NOW), [(3, 0)]);
+    assert_eq!(store.in_flight(bob, NOW).unwrap(), 0);
+    let waiting = store.awaiting(bob, &[1; 16]).unwrap();
+    assert_eq!(waiting[0].new, entry(bob, None, 1));
     store.dequeue(first).unwrap();
-    assert_eq!(due(&store, NOW), [(item(3), 0)]);
+    assert!(store.awaiting(bob, &[1; 16]).unwrap().is_empty());
+
+    let mut receipt = entry(bob, None, 5);
+    receipt.urgent = true;
+    store.enqueue(&receipt, NOW).unwrap();
+    assert_eq!(store.due(bob, true, NOW, 9).unwrap()[0].new, receipt);
+    assert_eq!(due(&store, NOW), [(3, 0)]);
+
+    // Relayed: handed to the admin, confirmed by the recipient.
+    let mut relayed = entry(admin, None, 4);
+    relayed.recipient = bob;
+    store.enqueue(&relayed, NOW).unwrap();
+    store.dequeue_received(admin, &[4; 16]).unwrap();
+    assert_eq!(store.due(admin, false, NOW, 9).unwrap().len(), 1);
+    assert!(store.queued_bytes(admin).unwrap() > 0);
+    store.dequeue_received(bob, &[4; 16]).unwrap();
+    assert!(store.due(admin, false, NOW, 9).unwrap().is_empty());
+}
+
+#[test]
+fn settings_survive_restarts() {
+    let setup = Setup::new();
+    let mut store = setup.open();
+    assert_eq!(store.settings().unwrap(), Settings::default());
+    let settings = Settings {
+        keep_secs: Some(5),
+        prekey_rotated_at: NOW,
+    };
+    store.save_settings(&settings).unwrap();
+    drop(store);
+    assert_eq!(setup.open().settings().unwrap(), settings);
 }
 
 // ---- attachments ----
@@ -538,7 +589,10 @@ fn attachments_arrive_in_any_order_across_restarts() {
     // A corrupt chunk is only noticed at the end; everything is asked for again.
     let mut bad = chunk(1).to_vec();
     bad[5] ^= 1;
-    assert_eq!(add(&mut store, 1, &bad).unwrap(), ChunkOutcome::Mismatch);
+    assert_eq!(
+        add(&mut store, 1, &bad).unwrap(),
+        ChunkOutcome::Mismatch(key)
+    );
     for i in [1, 2] {
         assert_eq!(
             add(&mut store, i, &chunk(i)).unwrap(),
@@ -620,8 +674,9 @@ fn nothing_readable_reaches_the_disk() {
     let (_, sent) = store.add_attachment(file, &mut &*content).unwrap();
     let friends = group(&setup.me, "Secret Society");
     store.save_group(&friends).unwrap();
-    let queued = OutboxItem::Envelope(b"queued words".to_vec());
-    store.enqueue(id, None, &queued, NOW).unwrap();
+    let mut queued = entry(id, None, 0);
+    queued.item = OutboxItem::Envelope(b"queued words".to_vec());
+    store.enqueue(&queued, NOW).unwrap();
     store
         .with_sessions(id, |s, peer| {
             s.encrypt(&setup.me, peer, b"").map_err(StoreError::from)
@@ -724,10 +779,9 @@ fn wipe_destroys_everything_even_while_locked() {
     store.lock();
     store.wipe().unwrap();
     assert_eq!(setup.files(), 0);
-    assert!(!setup.dir.path().join(DB_FILE_NAME).exists());
-    assert_eq!(fs::read_dir(setup.dir.path()).unwrap().count(), 1);
-
-    let store = setup.open();
+    // Usable again at once, with nothing left of the old data.
+    store.unlock(setup.me.at_rest_keys()).unwrap();
+    assert_eq!(store.next_pending().unwrap(), None);
     assert_eq!(store.load_keystore().unwrap(), None);
     assert_eq!(store.contacts().unwrap().count(), 0);
 }

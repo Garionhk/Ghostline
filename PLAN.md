@@ -36,7 +36,7 @@ HMAC tag, a legacy v1 envelope, and canonical-JSON signing. Ghostline v1 simplif
 
 | Concern | Python (Umbellar) | Ghostline |
 |---|---|---|
-| Wire encoding | JSON text frames, base64 fields (+33% on media) | **Binary**: a `postcard` (serde) encoding with version + type tags, in WebSocket binary frames. Media chunks are sent as raw bytes. |
+| Wire encoding | JSON text frames, base64 fields (+33% on media) | **Binary**: a `postcard` (serde) encoding with version + type tags, in WebSocket binary frames. Media chunks are sent as raw bytes. (Phase 3: plain TCP instead of WebSocket, which added nothing.) |
 | Message AEAD | SecretBox + HMAC-SHA256/16 over the header | **XChaCha20-Poly1305** with the ratchet header as AEAD associated data. One primitive, one tag. |
 | Ratchet KDFs | HKDF-SHA256 with "Umbellar_*" info strings | Same Signal construction, with domain labels `"Ghostline/v1/..."`. Ratchet state is stored in a binary encoding and encrypted at rest. |
 | Session bootstrap | DH(static, static) root, with ad-hoc simultaneous-init reconciliation | **X3DH-style handshake without a server.** Each contact card carries a signed prekey. Messages sent before the first reply become forward-secret only once the recipient deletes that prekey (see `docs/PROTOCOL.md` §9). Simultaneous initiation is resolved deterministically (lower key wins), as before. |
@@ -46,7 +46,7 @@ HMAC tag, a legacy v1 envelope, and canonical-JSON signing. Ghostline v1 simplif
 | Padding | Length prefix + 256/1K/4K/16K buckets | Same buckets, kept. |
 | At-rest KDF | BLAKE2b keyed, truncated | HKDF-SHA256 from a random data key kept inside the key store, with labels `"Ghostline/v1/atrest/{messages,files,sessions}"`. Changing the passphrase re-encrypts only the key store. |
 | mDNS | `_ddm._tcp.local.` + TXT fp | `_ghostline._tcp.local.` The TXT record carries a **rotating blinded tag** instead of the raw fingerprint, so the LAN doesn't broadcast who you are; contacts recognize each other's tags. |
-| Transport auth | None at the connection level; per-frame crypto only | Per-frame E2E crypto is kept. A connection handshake proves the peer's identity, so unknown peers are dropped before any frame is parsed. |
+| Transport auth | None at the connection level; per-frame crypto only | Per-frame E2E crypto is kept. Connections use the Noise protocol (XK), which proves both identities and hides them from the network, so unknown peers are dropped before any frame is parsed. |
 
 Protocol details go into `docs/PROTOCOL.md` in phase 1. It is a short, versioned spec.
 
@@ -87,7 +87,7 @@ instances run side by side for testing.
 | Secret hygiene | `zeroize`. This delivers real memory wiping on lock, which the Python version could not. `memsec` (mlock key pages) is a phase 7 extra. |
 | Encoding | `serde`, `postcard`, `serde_json` (settings only) |
 | SQLite | `rusqlite` (`bundled`); `bundled-sqlcipher` is optional to also hide metadata |
-| Async / networking | `tokio`, `tokio-tungstenite`, `mdns-sd`, `tokio-socks` |
+| Async / networking | `tokio`, `snow` (Noise), `mdns-sd`, `tokio-socks` |
 | Tor | decision Q2 |
 | QR | `qrcode` (generate), `rqrr` + `image` (decode from file). Camera scan via `nokhwa` comes later. |
 | Audio / images | `rodio` (plays from memory), `image` |

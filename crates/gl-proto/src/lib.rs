@@ -13,7 +13,7 @@ mod signed;
 
 pub use codec::{CodecError, from_bytes, to_bytes};
 pub use envelope::{Content, Envelope, GroupId, MediaInfo, MediaKind, MsgId};
-pub use frame::{Frame, Initial, RatchetHeader};
+pub use frame::{Frame, Initial, Packet, RatchetHeader};
 pub use signed::{CardBody, KeyBundle, RosterBody, RosterMember, Signed};
 
 /// Wire protocol version, the first byte of every frame.
@@ -42,6 +42,9 @@ pub const MAX_NAME_LEN: usize = 255;
 
 /// Largest group, admin included.
 pub const MAX_GROUP_MEMBERS: usize = 30;
+
+/// Largest [`Packet`].
+pub const MAX_PACKET_SIZE: usize = MAX_FRAME_SIZE + 1;
 
 // A frame must always be able to carry a full chunk plus its overhead.
 const _: () = assert!(MAX_FRAME_SIZE > CHUNK_SIZE);

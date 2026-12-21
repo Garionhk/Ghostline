@@ -14,14 +14,16 @@ mod groups;
 mod messages;
 mod outbox;
 mod schema;
+mod settings;
 mod store;
 
 pub use contacts::{Contact, ContactId, ContactSource, NewContact};
 pub use error::StoreError;
 pub use files::FileId;
 pub use groups::{Group, GroupKey, GroupStatus};
-pub use messages::{Body, ChunkOutcome, Message, MessageKey, NewMessage, Status, Thread};
-pub use outbox::{OutboxEntry, OutboxId, OutboxItem};
+pub use messages::{Body, ChunkOutcome, Known, Message, MessageKey, NewMessage, Status, Thread};
+pub use outbox::{NewOutboxEntry, OutboxEntry, OutboxId, OutboxItem};
+pub use settings::Settings;
 pub use store::{PendingFrame, Store};
 
 /// File name of the SQLite database inside the data directory.

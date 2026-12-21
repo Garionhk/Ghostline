@@ -91,6 +91,8 @@ pub struct Message {
     pub key: MessageKey,
     /// Id chosen by the author.
     pub msg_id: MsgId,
+    /// Conversation it belongs to.
+    pub thread: Thread,
     /// Who wrote it; `None` for our own.
     pub author: Option<ContactId>,
     /// Delivery state.
@@ -109,6 +111,17 @@ pub struct Message {
     pub body: Body,
 }
 
+/// What we know about an incoming message id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known {
+    /// Never seen.
+    New,
+    /// Stored, in this state.
+    Stored(Status),
+    /// Received and deleted since.
+    Deleted,
+}
+
 /// Result of storing an attachment chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkOutcome {
@@ -120,7 +133,7 @@ pub enum ChunkOutcome {
     Complete(MessageKey),
     /// All chunks arrived but the content does not match the announced hash.
     /// Everything has to be sent again.
-    Mismatch,
+    Mismatch(MessageKey),
 }
 
 const COLUMNS: &str =
@@ -180,23 +193,49 @@ impl Store {
     }
 
     fn is_known(&self, new: &NewMessage) -> Result<bool, StoreError> {
-        let (contact, grp) = columns(new)?;
-        let known = self
+        columns(new)?;
+        if let Some(author) = new.author {
+            return Ok(self.known(new.thread, author, &new.msg_id)? != Known::New);
+        }
+        let (filter, id) = thread_filter(new.thread);
+        let sql = format!("SELECT 1 FROM messages WHERE {filter} AND outgoing AND msg_id = ?2");
+        Ok(self
+            .conn
+            .prepare_cached(&sql)?
+            .exists(params![id, new.msg_id])?)
+    }
+
+    /// Whether we received a message before.
+    pub fn known(
+        &self,
+        thread: Thread,
+        author: ContactId,
+        msg_id: &MsgId,
+    ) -> Result<Known, StoreError> {
+        let (filter, id) = thread_filter(thread);
+        let sql = format!(
+            "SELECT status FROM messages
+             WHERE {filter} AND contact = ?2 AND NOT outgoing AND msg_id = ?3"
+        );
+        let status: Option<i64> = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row(params![id, author.0, msg_id], |r| r.get(0))
+            .optional()?;
+        if let Some(status) = status {
+            return Ok(Known::Stored(Status::from_sql(status)?));
+        }
+        let grp = match thread {
+            Thread::Contact(_) => 0,
+            Thread::Group(key) => key.0,
+        };
+        let deleted = self
             .conn
             .prepare_cached(
-                "SELECT 1 FROM messages WHERE msg_id = ?1 AND outgoing = ?2
-                 AND ifnull(contact, 0) = ?3 AND ifnull(grp, 0) = ?4
-                 UNION ALL
-                 SELECT 1 FROM tombstones WHERE msg_id = ?1 AND NOT ?2
-                 AND contact = ?3 AND grp = ?4",
+                "SELECT 1 FROM tombstones WHERE msg_id = ?1 AND contact = ?2 AND grp = ?3",
             )?
-            .exists(params![
-                new.msg_id,
-                new.author.is_none(),
-                contact.unwrap_or(0),
-                grp.unwrap_or(0)
-            ])?;
-        Ok(known)
+            .exists(params![msg_id, author.0, grp])?;
+        Ok(if deleted { Known::Deleted } else { Known::New })
     }
 
     fn insert(
@@ -279,9 +318,15 @@ impl Store {
         let outgoing: bool = row.get(4)?;
         let file: Option<String> = row.get(9)?;
         let context = body_context(contact, grp, outgoing, &msg_id);
+        let thread = match (contact, grp) {
+            (_, Some(grp)) => Thread::Group(GroupKey(grp)),
+            (Some(contact), None) => Thread::Contact(ContactId(contact)),
+            (None, None) => return Err(StoreError::Damaged("message without conversation")),
+        };
         Ok(Message {
             key: MessageKey(row.get(0)?),
             msg_id,
+            thread,
             author: contact.filter(|_| !outgoing).map(ContactId),
             status: Status::from_sql(row.get(5)?)?,
             read: row.get(6)?,
@@ -303,6 +348,16 @@ impl Store {
             params![key.0, status as i64, Status::Delivered as i64],
         )?;
         Ok(())
+    }
+
+    /// Note that one of our messages was handed to the network. Returns
+    /// whether that is new.
+    pub fn mark_sent(&mut self, key: MessageKey) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET status = ?2 WHERE id = ?1 AND status = ?3",
+            [key.0, Status::Sent as i64, Status::Sending as i64],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Note that `from` confirmed one of our messages in `thread` and stop
@@ -330,7 +385,7 @@ impl Store {
                 [key, from.0],
             )?;
             s.conn.execute(
-                "DELETE FROM outbox WHERE message = ?1 AND contact = ?2",
+                "DELETE FROM outbox WHERE message = ?1 AND recipient = ?2",
                 [key, from.0],
             )?;
             if matches!(thread, Thread::Contact(_)) {
@@ -408,7 +463,7 @@ impl Store {
             (Status::Received, ChunkOutcome::Complete(message.key))
         } else {
             have.fill(0);
-            (Status::Receiving, ChunkOutcome::Mismatch)
+            (Status::Receiving, ChunkOutcome::Mismatch(message.key))
         };
         self.conn.execute(
             "UPDATE messages SET status = ?2, have = ?3 WHERE id = ?1",

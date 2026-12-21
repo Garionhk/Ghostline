@@ -68,6 +68,14 @@ pub enum Content {
         #[serde(with = "serde_bytes")]
         frame: Vec<u8>,
     },
+    /// The admin passes on a frame from another member.
+    GroupForward {
+        /// Group both ends belong to.
+        group: GroupId,
+        /// Encoded [`crate::Frame`] from the author.
+        #[serde(with = "serde_bytes")]
+        frame: Vec<u8>,
+    },
 }
 
 /// How an attachment is presented.

@@ -1,31 +1,49 @@
 //! Messages waiting to be delivered.
 
 use gl_proto::MsgId;
-use rusqlite::params;
+use rusqlite::{Params, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{ContactId, FileId, MessageKey, Store, StoreError, messages::damaged, store::sql_time};
+use crate::{
+    ContactId, GroupKey, MessageKey, Store, StoreError, messages::damaged, store::sql_time,
+};
+
+/// Entries waiting longer than this were not merely sent a moment ago; they
+/// were put aside on purpose.
+const ASIDE_SECS: u64 = 600;
 
 /// Local number of a queue entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OutboxId(i64);
 
-/// What to deliver.
+/// What to deliver. It is encrypted for the network when it is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutboxItem {
-    /// An encoded envelope, to be encrypted when it is sent.
+    /// An encoded envelope.
     Envelope(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// A finished frame, forwarded unchanged for a group.
-    Frame(#[serde(with = "serde_bytes")] Vec<u8>),
-    /// One chunk of an attachment, read from its file when it is sent.
+    /// One chunk of the attachment of the tracked message.
     Chunk {
-        /// Message announcing the attachment.
-        parent: MsgId,
-        /// The attachment file.
-        file: FileId,
         /// Zero-based position.
         index: u32,
     },
+}
+
+/// Something to queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOutboxEntry {
+    /// Who to hand it to: the recipient, or a group's admin who passes it on.
+    pub contact: ContactId,
+    /// Who it is for in the end.
+    pub recipient: ContactId,
+    /// Message it belongs to. The entry disappears with the message.
+    pub message: Option<MessageKey>,
+    /// Id that `contact` will confirm.
+    pub ack: MsgId,
+    /// This is itself a confirmation. It must not wait behind entries that
+    /// wait for one, or both sides could wait for each other forever.
+    pub urgent: bool,
+    /// What to deliver.
+    pub item: OutboxItem,
 }
 
 /// A queue entry.
@@ -33,68 +51,106 @@ pub enum OutboxItem {
 pub struct OutboxEntry {
     /// Local number.
     pub id: OutboxId,
-    /// Message whose delivery this entry tracks, if any.
-    pub message: Option<MessageKey>,
     /// Delivery attempts so far.
     pub attempts: u32,
-    /// What to deliver.
-    pub item: OutboxItem,
+    /// What was queued.
+    pub new: NewOutboxEntry,
 }
 
 impl Store {
-    /// Queue something for a contact, due immediately. An entry tied to a
-    /// message disappears with it.
-    pub fn enqueue(
-        &mut self,
-        contact: ContactId,
-        message: Option<MessageKey>,
-        item: &OutboxItem,
-        now: u64,
-    ) -> Result<OutboxId, StoreError> {
+    /// Queue something, due immediately.
+    pub fn enqueue(&mut self, new: &NewOutboxEntry, now: u64) -> Result<OutboxId, StoreError> {
         self.atomic(|s| {
             s.conn.execute(
-                "INSERT INTO outbox (contact, message, next_retry, data) VALUES (?1, ?2, ?3, x'')",
-                params![contact.0, message.map(|m| m.0), sql_time(now)],
+                "INSERT INTO outbox (contact, recipient, message, ack, urgent, next_retry, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, x'')",
+                params![
+                    new.contact.0,
+                    new.recipient.0,
+                    new.message.map(|m| m.0),
+                    new.ack,
+                    new.urgent,
+                    sql_time(now)
+                ],
             )?;
             let id = s.conn.last_insert_rowid();
-            s.update_sealed("outbox", id, item)?;
+            s.update_sealed("outbox", id, &new.item)?;
             Ok(OutboxId(id))
         })
     }
 
-    /// Contacts with something due.
-    pub fn due_contacts(&self, now: u64) -> Result<Vec<ContactId>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT contact FROM outbox WHERE next_retry <= ?1 ORDER BY contact",
-        )?;
-        let rows = stmt.query_map([sql_time(now)], |r| r.get(0).map(ContactId))?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// Up to `limit` due entries for a contact, in the order they were queued.
+    /// Up to `limit` due entries for a contact, in the order they were queued:
+    /// either the urgent ones or the others.
     pub fn due(
         &self,
         contact: ContactId,
+        urgent: bool,
         now: u64,
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, message, attempts, data FROM outbox
-             WHERE contact = ?1 AND next_retry <= ?2 ORDER BY id LIMIT ?3",
-        )?;
-        let mut rows = stmt.query(params![contact.0, sql_time(now), limit])?;
+        self.query_outbox(
+            "contact = ?1 AND urgent = ?2 AND next_retry <= ?3 ORDER BY id LIMIT ?4",
+            params![contact.0, urgent, sql_time(now), limit],
+        )
+    }
+
+    /// Entries that `contact` confirms with `ack`.
+    pub fn awaiting(
+        &self,
+        contact: ContactId,
+        ack: &MsgId,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        self.query_outbox("contact = ?1 AND ack = ?2", params![contact.0, ack])
+    }
+
+    fn query_outbox(
+        &self,
+        filter: &str,
+        params: impl Params,
+    ) -> Result<Vec<OutboxEntry>, StoreError> {
+        let sql = format!(
+            "SELECT id, contact, recipient, message, ack, attempts, data, urgent
+             FROM outbox WHERE {filter}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params)?;
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let sealed = row.get_ref(3)?.as_blob().map_err(damaged)?;
+            let sealed = row.get_ref(6)?.as_blob().map_err(damaged)?;
             entries.push(OutboxEntry {
                 id: OutboxId(id),
-                message: row.get::<_, Option<i64>>(1)?.map(MessageKey),
-                attempts: row.get(2)?,
-                item: self.unseal(&format!("outbox/{id}"), sealed)?,
+                attempts: row.get(5)?,
+                new: NewOutboxEntry {
+                    contact: ContactId(row.get(1)?),
+                    recipient: ContactId(row.get(2)?),
+                    message: row.get::<_, Option<i64>>(3)?.map(MessageKey),
+                    ack: row.get(4)?,
+                    urgent: row.get(7)?,
+                    item: self.unseal(&format!("outbox/{id}"), sealed)?,
+                },
             });
         }
         Ok(entries)
+    }
+
+    /// Entries sent to a contact that they have not confirmed yet.
+    pub fn in_flight(&self, contact: ContactId, now: u64) -> Result<u32, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT count(*) FROM outbox
+             WHERE contact = ?1 AND NOT urgent AND attempts > 0 AND next_retry > ?2 AND next_retry <= ?3",
+        )?;
+        let window = params![contact.0, sql_time(now), sql_time(now + ASIDE_SECS)];
+        Ok(stmt.query_row(window, |r| r.get(0))?)
+    }
+
+    /// Bytes queued for a contact, not counting attachments of our own.
+    pub fn queued_bytes(&self, contact: ContactId) -> Result<u64, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT ifnull(sum(length(data)), 0) FROM outbox WHERE contact = ?1")?;
+        let bytes: i64 = stmt.query_row([contact.0], |r| r.get(0))?;
+        Ok(bytes.unsigned_abs())
     }
 
     /// Count an attempt and wait until `next_retry` before the next one.
@@ -106,11 +162,13 @@ impl Store {
         Ok(())
     }
 
-    /// Make waiting entries due now, for one contact or for everyone.
-    pub fn retry_now(&mut self, contact: Option<ContactId>) -> Result<(), StoreError> {
+    /// Send a contact's unconfirmed entries again now, except those put aside
+    /// for longer than ten minutes.
+    pub fn retry_now(&mut self, contact: ContactId, now: u64) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE outbox SET attempts = 0, next_retry = 0 WHERE ?1 IS NULL OR contact = ?1",
-            [contact.map(|c| c.0)],
+            "UPDATE outbox SET attempts = 0, next_retry = 0
+             WHERE contact = ?1 AND next_retry <= ?2",
+            params![contact.0, sql_time(now + ASIDE_SECS)],
         )?;
         Ok(())
     }
@@ -119,6 +177,29 @@ impl Store {
     pub fn dequeue(&mut self, id: OutboxId) -> Result<(), StoreError> {
         self.conn
             .execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
+        Ok(())
+    }
+
+    /// Remove what is queued for a member of a group.
+    pub fn dequeue_group(&mut self, group: GroupKey, member: ContactId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE recipient = ?1
+             AND message IN (SELECT id FROM messages WHERE grp = ?2)",
+            [member.0, group.0],
+        )?;
+        Ok(())
+    }
+
+    /// Remove an entry its final recipient confirmed.
+    pub fn dequeue_received(
+        &mut self,
+        recipient: ContactId,
+        ack: &MsgId,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE recipient = ?1 AND ack = ?2",
+            params![recipient.0, ack],
+        )?;
         Ok(())
     }
 }

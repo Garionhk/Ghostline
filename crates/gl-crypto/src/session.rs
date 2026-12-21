@@ -50,8 +50,15 @@ impl PeerSessions {
         peer: &PeerKeys,
         plain: &[u8],
     ) -> Result<Frame, CryptoError> {
-        if self.sessions.is_empty() {
-            self.sessions.push(initiate(me, peer)?);
+        // An unanswered session made with a prekey the peer has since replaced
+        // may be unreadable to them, so start over with the new one.
+        let outdated = |s: &Session| {
+            let initial = s.unconfirmed.as_ref();
+            initial.is_some_and(|i| i.prekey_id != peer.bundle().prekey_id)
+        };
+        if self.sessions.first().is_none_or(outdated) {
+            self.sessions.insert(0, initiate(me, peer)?);
+            self.sessions.truncate(MAX_SESSIONS);
         }
         let session = &mut self.sessions[0];
         let mine = me.keys();

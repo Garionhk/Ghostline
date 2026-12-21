@@ -235,6 +235,22 @@ fn prekey_rotation() {
 }
 
 #[test]
+fn an_unanswered_session_is_restarted_with_newer_keys() {
+    let (mut a, mut b, ka, old_kb) = pair();
+    let first = a.send(&old_kb, b"unread");
+    b.id.rotate_prekey(0);
+    assert!(b.receive(&ka, &first).is_err());
+    let new_kb = b.id.keys();
+    let f = a.send(&new_kb, b"hello");
+    assert_eq!(b.receive(&ka, &f).unwrap(), b"hello");
+    // Once answered, later rotations do not matter.
+    let f = b.send(&ka, b"hi");
+    a.receive(&new_kb, &f).unwrap();
+    b.id.rotate_prekey(0);
+    assert!(a.send(&b.id.keys(), b"").initial.is_none());
+}
+
+#[test]
 fn recovers_when_one_side_loses_its_sessions() {
     let (mut a, mut b, ka, kb) = connected();
     b.sessions = PeerSessions::default();
