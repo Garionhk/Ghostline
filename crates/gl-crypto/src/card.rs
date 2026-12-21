@@ -1,0 +1,82 @@
+//! Contact cards: how users exchange identities out of band.
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use gl_proto::{CARD_PREFIX, CardBody, MAX_NAME_LEN, Signed, from_bytes, to_bytes};
+
+use crate::{CryptoError, Identity, PeerKeys, identity::verify};
+
+const CARD_LABEL: &str = "sign/card";
+const MAX_CARD_TEXT: usize = 4096;
+
+/// A contact card whose signatures have been checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    /// Name the owner chose. Anyone can claim any name.
+    pub name: String,
+    /// The owner's keys.
+    pub keys: PeerKeys,
+    /// The owner's `.onion` address, if any.
+    pub onion: Option<String>,
+}
+
+impl Card {
+    /// Create the text form of our own card (`GL1:...`).
+    pub fn export(identity: &Identity, onion: Option<&str>) -> Result<String, CryptoError> {
+        let body = CardBody {
+            name: identity.name().to_owned(),
+            bundle: identity.bundle()?,
+            onion: onion.map(str::to_owned),
+        };
+        if !valid(&body) {
+            return Err(CryptoError::BadCard);
+        }
+        let signed = to_bytes(&identity.sign(CARD_LABEL, &body)?)?;
+        Ok(format!("{CARD_PREFIX}{}", URL_SAFE_NO_PAD.encode(signed)))
+    }
+
+    /// Parse and verify a card. Whitespace, such as line breaks added by a mail
+    /// program, is ignored.
+    pub fn import(text: &str) -> Result<Self, CryptoError> {
+        if text.len() > MAX_CARD_TEXT {
+            return Err(CryptoError::BadCard);
+        }
+        let text: String = text.split_whitespace().collect();
+        let encoded = text.strip_prefix(CARD_PREFIX).ok_or(CryptoError::BadCard)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| CryptoError::BadCard)?;
+        let signed: Signed<CardBody> = from_bytes(&bytes).map_err(|_| CryptoError::BadCard)?;
+        let claimed = signed.peek().map_err(|_| CryptoError::BadCard)?;
+        let keys = PeerKeys::verify(&claimed.bundle)?;
+        let body = verify(CARD_LABEL, &keys.bundle().verify_key, &signed)?;
+        if !valid(&body) {
+            return Err(CryptoError::BadCard);
+        }
+        Ok(Self {
+            name: body.name,
+            keys,
+            onion: body.onion,
+        })
+    }
+}
+
+fn valid(body: &CardBody) -> bool {
+    valid_name(&body.name) && body.onion.as_deref().is_none_or(valid_onion)
+}
+
+/// Non-empty, short, and free of characters that could disguise other text.
+pub(crate) fn valid_name(name: &str) -> bool {
+    let deceptive = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200E}' | '\u{200F}')
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    !name.trim().is_empty() && name.len() <= MAX_NAME_LEN && !name.chars().any(deceptive)
+}
+
+fn valid_onion(address: &str) -> bool {
+    let base32 = |b: u8| matches!(b, b'a'..=b'z' | b'2'..=b'7');
+    address
+        .strip_suffix(".onion")
+        .is_some_and(|host| host.len() == 56 && host.bytes().all(base32))
+}

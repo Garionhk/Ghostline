@@ -39,12 +39,12 @@ HMAC tag, a legacy v1 envelope, and canonical-JSON signing. Ghostline v1 simplif
 | Wire encoding | JSON text frames, base64 fields (+33% on media) | **Binary**: a `postcard` (serde) encoding with version + type tags, in WebSocket binary frames. Media chunks are sent as raw bytes. |
 | Message AEAD | SecretBox + HMAC-SHA256/16 over the header | **XChaCha20-Poly1305** with the ratchet header as AEAD associated data. One primitive, one tag. |
 | Ratchet KDFs | HKDF-SHA256 with "Umbellar_*" info strings | Same Signal construction, with domain labels `"Ghostline/v1/..."`. Ratchet state is stored in a binary encoding and encrypted at rest. |
-| Session bootstrap | DH(static, static) root, with ad-hoc simultaneous-init reconciliation | **X3DH-style handshake without a server.** Each contact card carries a signed prekey, so the first message gets better forward secrecy. Simultaneous initiation is resolved deterministically (lower key wins), as before. |
+| Session bootstrap | DH(static, static) root, with ad-hoc simultaneous-init reconciliation | **X3DH-style handshake without a server.** Each contact card carries a signed prekey. Messages sent before the first reply become forward-secret only once the recipient deletes that prekey (see `docs/PROTOCOL.md` §9). Simultaneous initiation is resolved deterministically (lower key wins), as before. |
 | Signed roster | Canonical JSON (sorted keys) + Ed25519 | Ed25519 over the **postcard bytes** of a fixed struct. Deterministic by construction, with no canonicalization pitfalls. |
-| Contact card | `DDM1:` + url-safe base64 JSON | `GL1:` + base32/base64url of a binary card **signed by the identity key**, so a tampered card is rejected. The QR code holds the same string. |
-| Fingerprint | SHA-256(vk‖pk) shown as 60 digits | Same idea, domain-separated: `SHA-256("Ghostline/v1/fp" ‖ vk ‖ pk)`, shown as 60 digits. |
+| Contact card | `DDM1:` + url-safe base64 JSON | `GL1:` + base64url of a binary card **signed by the identity key**, so an altered card is rejected. Safety numbers are still needed to detect a wholly substituted card. The QR code holds the same string. |
+| Fingerprint | SHA-256(vk‖pk) shown as 60 digits | Same idea, domain-separated. The 60 digits come from a separate SHA-512 so that all of them are evenly distributed. |
 | Padding | Length prefix + 256/1K/4K/16K buckets | Same buckets, kept. |
-| At-rest KDF | BLAKE2b keyed, truncated | HKDF-SHA256 from the Argon2id master key with labels `"Ghostline/v1/atrest/{messages,files,ratchet}"`. |
+| At-rest KDF | BLAKE2b keyed, truncated | HKDF-SHA256 from a random data key kept inside the key store, with labels `"Ghostline/v1/atrest/{messages,files,sessions}"`. Changing the passphrase re-encrypts only the key store. |
 | mDNS | `_ddm._tcp.local.` + TXT fp | `_ghostline._tcp.local.` The TXT record carries a **rotating blinded tag** instead of the raw fingerprint, so the LAN doesn't broadcast who you are; contacts recognize each other's tags. |
 | Transport auth | None at the connection level; per-frame crypto only | Per-frame E2E crypto is kept. A connection handshake proves the peer's identity, so unknown peers are dropped before any frame is parsed. |
 
@@ -84,7 +84,7 @@ instances run side by side for testing.
 | Ed25519 / X25519 | `ed25519-dalek`, `x25519-dalek` |
 | AEAD | `chacha20poly1305` (XChaCha20-Poly1305) |
 | Argon2id / HKDF / SHA-256 | `argon2`, `hkdf`, `sha2` |
-| Secret hygiene | `zeroize`, `secrecy`, `memsec` (mlock key pages). This delivers real memory wiping on lock, which the Python version could not. |
+| Secret hygiene | `zeroize`. This delivers real memory wiping on lock, which the Python version could not. `memsec` (mlock key pages) is a phase 7 extra. |
 | Encoding | `serde`, `postcard`, `serde_json` (settings only) |
 | SQLite | `rusqlite` (`bundled`); `bundled-sqlcipher` is optional to also hide metadata |
 | Async / networking | `tokio`, `tokio-tungstenite`, `mdns-sd`, `tokio-socks` |
@@ -128,7 +128,7 @@ Plan: A in v1, behind a `TorBackend` trait so we can switch to Arti once it is r
 | 4 | **Tor transport**: process supervisor with no orphans, bootstrap %, stable onion address, SOCKS dial, presence, bridges | Two peers message over onion; the address is unchanged after a restart. |
 | 5 | **Desktop UI**: full feature parity with the PySide6 GUI; i18n en/zh-Hant/zh-Hans; auto-lock; shortcuts; QR show + scan from image | You use it day to day on Windows. |
 | 6 | **Packaging + macOS/Linux bring-up**: installers, per-OS tor bundling or detection, icons, signing/notarization notes | Install and message across all three OSes. |
-| 7 | **Extras (optional)**: camera QR scan, SQLCipher whole-DB encryption, Arti backend, duress passphrase, Android | Separate approvals. |
+| 7 | **Extras (optional)**: camera QR scan, SQLCipher whole-DB encryption, mlock for key pages, Arti backend, duress passphrase, Android | Separate approvals. |
 
 Rough size: about 5–6k lines of Rust for the core, plus the UI. Phases 1–4 carry the risk.
 Phase 5 is large but straightforward.

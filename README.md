@@ -14,8 +14,8 @@ not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Workspace, crate skeletons, Tauri shell, CI | ✅ |
-| 1 | `gl-crypto` + `gl-proto` + `docs/PROTOCOL.md` | ⏳ next |
-| 2 | `gl-store` (SQLite, encrypted columns, secure delete) | |
+| 1 | `gl-crypto` + `gl-proto` + [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | ✅ |
+| 2 | `gl-store` (SQLite, encrypted columns, secure delete) | ⏳ next |
 | 3 | LAN transport + core pipeline + `ghostline-cli` | |
 | 4 | Tor transport | |
 | 5 | Desktop UI | |
