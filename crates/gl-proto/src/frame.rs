@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CodecError, KeyBundle, MAX_FRAME_SIZE, Signed, WIRE_VERSION, from_bytes, to_bytes};
+use crate::{CardBody, CodecError, MAX_FRAME_SIZE, Signed, WIRE_VERSION, from_bytes, to_bytes};
 
 /// Handshake data attached until the peer has answered on a new session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,19 +29,20 @@ pub struct RatchetHeader {
 pub enum Packet {
     /// An encrypted message.
     Frame(Frame),
-    /// The sender's current keys, exchanged on every connection.
-    Keys(Signed<KeyBundle>),
+    /// The sender's current contact card, exchanged on every connection.
+    Card(Signed<CardBody>),
 }
 
 const PACKET_FRAME: u8 = 0;
-const PACKET_KEYS: u8 = 1;
+// 1 was a bare key bundle during development.
+const PACKET_CARD: u8 = 2;
 
 impl Packet {
     /// Kind byte followed by the content.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         let (kind, body) = match self {
             Self::Frame(frame) => (PACKET_FRAME, frame.encode()?),
-            Self::Keys(keys) => (PACKET_KEYS, to_bytes(keys)?),
+            Self::Card(card) => (PACKET_CARD, to_bytes(card)?),
         };
         let mut out = vec![kind];
         out.extend(body);
@@ -52,7 +53,7 @@ impl Packet {
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         match bytes.split_first() {
             Some((&PACKET_FRAME, body)) => Ok(Self::Frame(Frame::decode(body)?)),
-            Some((&PACKET_KEYS, body)) => Ok(Self::Keys(from_bytes(body)?)),
+            Some((&PACKET_CARD, body)) => Ok(Self::Card(from_bytes(body)?)),
             _ => Err(CodecError::Malformed),
         }
     }

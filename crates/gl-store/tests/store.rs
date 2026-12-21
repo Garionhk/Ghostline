@@ -518,6 +518,8 @@ fn settings_survive_restarts() {
     let settings = Settings {
         keep_secs: Some(5),
         prekey_rotated_at: NOW,
+        tor: false,
+        bridges: vec!["1.2.3.4:5".into()],
     };
     store.save_settings(&settings).unwrap();
     drop(store);

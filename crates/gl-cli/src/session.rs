@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use gl_core::{
     Body, Contact, ContactId, ContactSource, Core, CoreError, Event, Group, GroupKey, GroupStatus,
-    KdfParams, Message, MessageKey, Status, Thread,
+    KdfParams, Message, MessageKey, Status, Thread, TorStatus,
 };
 use tokio::sync::mpsc;
 
@@ -36,6 +36,10 @@ Type a message and press Enter to send it to the open conversation.
   /join <group>              open a group's conversation
   /kick <group> <contact>    remove a member
   /leave <group>             leave a group
+
+  /tor [on|off]              show or change whether Tor is used
+  /bridge <line>             reach Tor through this bridge as well
+  /bridge off                use no bridges
 
   /lock, /unlock             forget the keys, enter the passphrase again
   /passphrase                change the passphrase
@@ -151,7 +155,7 @@ impl Session {
                 let card = rest.to_owned();
                 let id = self.core.call(move |e| e.add_contact(&card)).await?;
                 let name = self.name(id).await?;
-                println!("Added {name}. They must add your card too.");
+                println!("Added {name}. They need your card too.");
             }
             "contacts" => self.list_contacts().await?,
             "number" => self.numbers(first).await?,
@@ -239,6 +243,33 @@ impl Session {
             "leave" => {
                 let group = self.group(first).await?.0;
                 self.core.call(move |e| e.leave_group(group)).await?;
+            }
+            "tor" => {
+                let settings = self.core.call(|e| e.settings()).await?;
+                match first {
+                    "on" | "off" => {
+                        let on = first == "on";
+                        self.core
+                            .call(move |e| e.set_tor(on, settings.bridges))
+                            .await?;
+                    }
+                    _ => {
+                        let status = self.core.call(|e| Ok(e.tor_status().clone())).await?;
+                        println!("{}", tor_text(&status));
+                        println!("{} bridges", settings.bridges.len());
+                    }
+                }
+            }
+            "bridge" => {
+                let mut settings = self.core.call(|e| e.settings()).await?;
+                match rest {
+                    "" => return Err(CoreError::Invalid("bridge")),
+                    "off" => settings.bridges.clear(),
+                    line => settings.bridges.push(line.to_owned()),
+                }
+                self.core
+                    .call(move |e| e.set_tor(settings.tor, settings.bridges))
+                    .await?;
             }
             "lock" => {
                 self.open = None;
@@ -469,12 +500,23 @@ impl Session {
                 let name = self.thread_name(Thread::Group(key)).await?;
                 println!("* group {name} changed, see /groups");
             }
+            Event::Tor(status) => println!("* {}", tor_text(&status)),
             Event::Locked => println!("* locked, /unlock to continue"),
             Event::Unlocked => println!("* unlocked"),
             Event::Wiped => println!("* all data is gone"),
             Event::MessagesDeleted | Event::ContactChanged(_) => {}
         }
         Ok(())
+    }
+}
+
+fn tor_text(status: &TorStatus) -> String {
+    match status {
+        TorStatus::Off => "Tor is off".into(),
+        TorStatus::Missing => "Tor is not installed; only the local network works".into(),
+        TorStatus::Starting(percent) => format!("Tor is connecting, {percent}%"),
+        TorStatus::Ready => "Tor is connected".into(),
+        TorStatus::Failed(err) => format!("Tor failed and will be tried again: {}", clean(err)),
     }
 }
 

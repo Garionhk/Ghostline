@@ -20,6 +20,7 @@ impl Node {
             port: 0,
             loopback: !discovery,
             discovery,
+            tor: None,
         };
         Self {
             id: Identity::generate(name),
@@ -32,11 +33,19 @@ impl Node {
         self.id.keys().fingerprint()
     }
 
+    fn contact(&self) -> NetContact {
+        NetContact {
+            keys: self.id.keys(),
+            onion: None,
+        }
+    }
+
     fn know(&self, contacts: &[&Node]) {
         self.net.set_identity(Some(NetIdentity {
             key: self.id.channel_key(),
             me: self.id.keys(),
-            contacts: contacts.iter().map(|c| c.id.keys()).collect(),
+            contacts: contacts.iter().map(|c| c.contact()).collect(),
+            tor: None,
         }));
     }
 

@@ -17,8 +17,8 @@ not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 | 1 | `gl-crypto` + `gl-proto` + [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | ✅ |
 | 2 | `gl-store` (encrypted SQLite storage, attachments, wipe) + [`docs/STORAGE.md`](docs/STORAGE.md) | ✅ |
 | 3 | LAN transport + core pipeline + `ghostline-cli` | ✅ |
-| 4 | Tor transport | ⏳ next |
-| 5 | Desktop UI | |
+| 4 | Tor transport | ✅ |
+| 5 | Desktop UI | ⏳ next |
 | 6 | Packaging for Windows / macOS / Linux | |
 
 ## Layout
@@ -53,17 +53,30 @@ cargo run -p gl-app           # desktop app
 Set `GHOSTLINE_DATA_DIR` or pass `--data-dir` to run several instances with separate
 data folders.
 
+## Tor
+
+Ghostline needs the `tor` program to reach contacts outside the local network. It looks
+for a folder named `tor` next to itself, then on the `PATH` and in Tor Browser, or
+takes `--tor <program>`. For disguised bridges, `lyrebird` must be in the same folder
+or in `pluggable_transports` below it. The Tor Expert Bundle from
+<https://www.torproject.org/download/tor/> contains both.
+
+`GHOSTLINE_TOR=<path of tor> cargo test -p gl-cli -- --ignored` tests over the real
+Tor network.
+
 ## Try it on two computers
 
 1. Build with `cargo build --release -p gl-cli` and copy
    `target/release/ghostline-cli` (`.exe` on Windows) to both computers.
-2. Start it on both, on the same network. Choose a name and a passphrase. If the
+   For use over the internet, put the `tor` folder next to it.
+2. Start it on both. Choose a name and a passphrase. If the
    firewall asks, allow access on private networks.
 3. On each, run `/card` and send the text to the other computer. There, run
    `/add <text>`.
-4. Both show "is online" within a few seconds. `/open 1`, then type.
+4. Both show "is online": within seconds on the same network, within a minute or two
+   over Tor. `/open 1`, then type.
 
-If they do not find each other, one side can run `/connect 1 <ip>:<port>` with the
+If they do not find each other on the same network, one side can run `/connect 1 <ip>:<port>` with the
 address of the other computer and the port it printed at the start.
 
 ## License

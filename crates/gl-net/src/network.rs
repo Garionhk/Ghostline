@@ -8,20 +8,26 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use gl_crypto::{ChannelKey, DiscoveryKey, Fingerprint, PeerKeys};
+use gl_crypto::{ChannelKey, DiscoveryKey, Fingerprint, OnionKey, PeerKeys};
+use gl_proto::ONION_PORT;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
+use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, warn};
 
 use crate::{
     discovery::{Discovery, Sighting},
     link::{self, LinkError, Reader, Stream, Writer},
+    tor::{self, State, TorProgram, TorStatus, Wish},
 };
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Generous, because Tor can take seconds for each step.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time to find a contact's onion service and build a path to it.
+const TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Callers allowed to be mid-handshake at once.
 const MAX_STRANGERS: usize = 32;
@@ -29,9 +35,11 @@ const MAX_STRANGERS: usize = 32;
 const MAX_LINKS_PER_PEER: usize = 2;
 const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(60);
+/// Each attempt over Tor is costly, and contacts call us when they come online.
+const TOR_RETRY_MAX: Duration = Duration::from_secs(300);
 
 /// How to run the network.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct NetConfig {
     /// TCP port to listen on; 0 picks a free one.
     pub port: u16,
@@ -39,6 +47,8 @@ pub struct NetConfig {
     pub loopback: bool,
     /// Find contacts on the LAN with mDNS.
     pub discovery: bool,
+    /// How to run Tor, if it is installed.
+    pub tor: Option<TorProgram>,
 }
 
 /// Who we are and who may connect.
@@ -49,7 +59,27 @@ pub struct NetIdentity {
     /// Our public keys.
     pub me: PeerKeys,
     /// Everyone we talk to directly. Nobody else can connect.
-    pub contacts: Vec<PeerKeys>,
+    pub contacts: Vec<NetContact>,
+    /// Set to use Tor.
+    pub tor: Option<NetTor>,
+}
+
+/// Someone we talk to directly.
+#[derive(Debug, Clone)]
+pub struct NetContact {
+    /// Their public keys.
+    pub keys: PeerKeys,
+    /// Their onion address.
+    pub onion: Option<String>,
+}
+
+/// How to use Tor.
+#[derive(Debug, Clone)]
+pub struct NetTor {
+    /// Our own onion service.
+    pub onion: OnionKey,
+    /// Bridges to reach the Tor network through, if it is blocked.
+    pub bridges: Vec<String>,
 }
 
 /// What happened on the network.
@@ -61,12 +91,16 @@ pub enum NetEvent {
     Disconnected(Fingerprint),
     /// A contact sent something.
     Packet(Fingerprint, Vec<u8>),
+    /// Tor's state changed.
+    Tor(TorStatus),
 }
 
 enum Command {
     Identity(Option<NetIdentity>),
     Send(Fingerprint, Vec<u8>),
     Address(Fingerprint, SocketAddr),
+    CallNow(Fingerprint),
+    EraseTor(oneshot::Sender<()>),
 }
 
 /// Handle to the running network. Dropping it closes everything.
@@ -95,6 +129,17 @@ impl Network {
         };
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (internal, internal_rx) = mpsc::channel(64);
+        let (wish, wish_rx) = watch::channel(Wish::default());
+        let missing = config.tor.is_none();
+        let first = if missing {
+            TorStatus::Missing
+        } else {
+            TorStatus::Off
+        };
+        let (tor_tx, tor_rx) = watch::channel(State::new(first));
+        if let Some(program) = config.tor {
+            tokio::spawn(tor::supervise(program, port, wish_rx, tor_tx));
+        }
         let manager = Manager {
             port,
             events,
@@ -106,8 +151,12 @@ impl Network {
             next_link: 0,
             routes: HashMap::new(),
             services: HashMap::new(),
+            tor_missing: missing,
+            wish,
+            tor: State::new(TorStatus::Off),
+            erasing: Vec::new(),
         };
-        tokio::spawn(manager.run(listener, command_rx, internal_rx));
+        tokio::spawn(manager.run(listener, command_rx, internal_rx, tor_rx));
         Ok(Self { commands, port })
     }
 
@@ -131,6 +180,20 @@ impl Network {
     pub fn add_address(&self, contact: Fingerprint, address: SocketAddr) {
         let _ = self.commands.send(Command::Address(contact, address));
     }
+
+    /// Try to reach a contact now instead of waiting for the next attempt.
+    pub fn call_now(&self, contact: Fingerprint) {
+        let _ = self.commands.send(Command::CallNow(contact));
+    }
+
+    /// Stop Tor and destroy its data. It can be used again after the next
+    /// [`Network::set_identity`].
+    pub async fn erase_tor(&self) {
+        let (done, erased) = oneshot::channel();
+        if self.commands.send(Command::EraseTor(done)).is_ok() {
+            let _ = erased.await;
+        }
+    }
 }
 
 type LinkId = u64;
@@ -141,6 +204,7 @@ enum Internal {
         id: LinkId,
         /// Dropping this closes the link.
         queue: mpsc::UnboundedSender<Vec<u8>>,
+        direct: bool,
     },
     Unlinked {
         peer: Fingerprint,
@@ -157,6 +221,8 @@ enum Internal {
 struct Link {
     id: LinkId,
     queue: mpsc::UnboundedSender<Vec<u8>>,
+    /// Not through Tor.
+    direct: bool,
 }
 
 /// How to reach a contact.
@@ -201,6 +267,11 @@ struct Manager {
     routes: HashMap<Fingerprint, Route>,
     /// Ghostline services seen on the LAN.
     services: HashMap<String, ([u8; 16], Vec<SocketAddr>)>,
+    tor_missing: bool,
+    wish: watch::Sender<Wish>,
+    tor: State,
+    /// Waiting for tor's data to be destroyed.
+    erasing: Vec<oneshot::Sender<()>>,
 }
 
 impl Manager {
@@ -209,6 +280,7 @@ impl Manager {
         listener: TcpListener,
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut internal: mpsc::Receiver<Internal>,
+        mut tor: watch::Receiver<State>,
     ) {
         let mut tick = interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -220,11 +292,15 @@ impl Manager {
                 },
                 Some(event) = internal.recv() => self.internal(event).await,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => self.answer(stream),
+                    Ok((stream, from)) => self.answer(stream, from),
                     // For example too many open files; do not spin.
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 },
                 sighting = sighting(self.discovery.as_ref()) => self.sighted(sighting),
+                Ok(()) = tor.changed() => {
+                    let state = tor.borrow_and_update().clone();
+                    self.tor_changed(state).await;
+                }
                 _ = tick.tick() => {}
             }
             self.advertise();
@@ -236,8 +312,13 @@ impl Manager {
         match command {
             Command::Identity(identity) => {
                 self.identity = identity.map(Arc::new);
+                self.wish_for_tor().await;
                 if let Some(identity) = self.identity.clone() {
-                    let known: Vec<_> = identity.contacts.iter().map(|c| c.fingerprint()).collect();
+                    let known: Vec<_> = identity
+                        .contacts
+                        .iter()
+                        .map(|c| c.keys.fingerprint())
+                        .collect();
                     self.routes.retain(|peer, _| known.contains(peer));
                     let gone: Vec<_> = self
                         .links
@@ -253,7 +334,9 @@ impl Manager {
                 }
             }
             Command::Send(to, packet) => {
-                if let Some(link) = self.links.get(&to).and_then(|links| links.last()) {
+                let links = self.links.get(&to).map_or(&[][..], |links| links);
+                let direct = links.iter().rev().find(|link| link.direct);
+                if let Some(link) = direct.or(links.last()) {
                     let _ = link.queue.send(packet);
                 }
             }
@@ -262,12 +345,33 @@ impl Manager {
                 route.fixed = Some(address);
                 route.try_now();
             }
+            Command::CallNow(contact) => {
+                if let Some(route) = self.routes.get_mut(&contact) {
+                    route.try_now();
+                }
+            }
+            Command::EraseTor(done) => {
+                if self.tor_missing {
+                    let _ = done.send(());
+                    return;
+                }
+                self.erasing.push(done);
+                self.wish.send_replace(Wish {
+                    erase: true,
+                    ..Wish::default()
+                });
+            }
         }
     }
 
     async fn internal(&mut self, event: Internal) {
         match event {
-            Internal::Linked { peer, id, queue } => {
+            Internal::Linked {
+                peer,
+                id,
+                queue,
+                direct,
+            } => {
                 let route = self.routes.entry(peer).or_default();
                 route.calling = false;
                 route.try_now();
@@ -275,15 +379,16 @@ impl Manager {
                 let welcome = self
                     .identity
                     .as_ref()
-                    .is_some_and(|me| me.contacts.iter().any(|c| c.fingerprint() == peer));
+                    .is_some_and(|me| me.contacts.iter().any(|c| c.keys.fingerprint() == peer));
                 if !welcome {
                     return;
                 }
                 let links = self.links.entry(peer).or_default();
                 let first = links.is_empty();
-                links.push(Link { id, queue });
+                links.push(Link { id, queue, direct });
                 if links.len() > MAX_LINKS_PER_PEER {
-                    links.remove(0);
+                    let slow = links.iter().position(|link| !link.direct);
+                    links.remove(slow.unwrap_or(0));
                 }
                 if first {
                     self.emit(NetEvent::Connected(peer)).await;
@@ -314,8 +419,10 @@ impl Manager {
             Internal::CallFailed(peer) => {
                 if let Some(route) = self.routes.get_mut(&peer) {
                     route.calling = false;
+                    let only_tor = route.fixed.is_none() && route.found.is_empty();
+                    let max = if only_tor { TOR_RETRY_MAX } else { RETRY_MAX };
                     route.next_try = Instant::now() + route.delay;
-                    route.delay = (route.delay * 2).min(RETRY_MAX);
+                    route.delay = (route.delay * 2).min(max);
                 }
             }
         }
@@ -325,9 +432,60 @@ impl Manager {
         let _ = self.events.send(event).await;
     }
 
+    // ---- Tor ----
+
+    /// Tell the Tor task what we need. While locked our onion service is
+    /// withdrawn, but tor keeps running for the connections that are open.
+    async fn wish_for_tor(&mut self) {
+        let wanted = self.identity.as_ref().map(|me| me.tor.clone());
+        if self.tor_missing {
+            let status = match wanted.flatten() {
+                Some(_) => TorStatus::Missing,
+                None => TorStatus::Off,
+            };
+            self.tor_changed(State::new(status)).await;
+            return;
+        }
+        self.wish.send_if_modified(|wish| {
+            let new = match wanted {
+                None => Wish {
+                    onion: None,
+                    ..wish.clone()
+                },
+                Some(tor) => Wish {
+                    onion: tor.as_ref().map(|tor| tor.onion.clone()),
+                    bridges: tor.map(|tor| tor.bridges),
+                    erase: false,
+                },
+            };
+            let changed = *wish != new;
+            *wish = new;
+            changed
+        });
+    }
+
+    async fn tor_changed(&mut self, state: State) {
+        if state.status == TorStatus::Off {
+            for done in self.erasing.drain(..) {
+                let _ = done.send(());
+            }
+        }
+        if state == self.tor {
+            return;
+        }
+        let ready = state.socks.is_some() && self.tor.socks != state.socks;
+        self.tor = state;
+        if ready {
+            for route in self.routes.values_mut() {
+                route.try_now();
+            }
+        }
+        self.emit(NetEvent::Tor(self.tor.status.clone())).await;
+    }
+
     // ---- connecting ----
 
-    fn answer(&mut self, stream: TcpStream) {
+    fn answer(&mut self, stream: TcpStream, from: SocketAddr) {
         let (Some(identity), Ok(permit)) = (
             self.identity.clone(),
             self.strangers.clone().try_acquire_owned(),
@@ -336,13 +494,16 @@ impl Manager {
         };
         let id = self.new_link_id();
         let internal = self.internal.clone();
+        // Callers through Tor arrive from our own tor process.
+        let direct = identity.tor.is_none() || !from.ip().is_loopback();
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
-            let call = link::answer(stream, &identity.key, &identity.contacts);
+            let contacts = identity.contacts.iter().map(|c| &c.keys);
+            let call = link::answer(stream, &identity.key, contacts);
             match timeout(HANDSHAKE_TIMEOUT, call).await {
                 Ok(Ok((peer, reader, writer))) => {
                     drop(permit);
-                    serve(peer.fingerprint(), id, reader, writer, internal).await;
+                    serve(peer.fingerprint(), id, direct, reader, writer, internal).await;
                 }
                 Ok(Err(err)) => debug!("refused a caller: {err}"),
                 Err(_) => debug!("a caller was too slow"),
@@ -356,26 +517,43 @@ impl Manager {
         };
         let now = Instant::now();
         for contact in &identity.contacts {
-            let peer = contact.fingerprint();
-            let connected = self.links.contains_key(&peer);
-            let Some(route) = self.routes.get_mut(&peer) else {
+            let peer = contact.keys.fingerprint();
+            let links = self.links.get(&peer).map_or(&[][..], |links| links);
+            let onion = contact.onion.clone().zip(self.tor.socks);
+            // A connection through Tor is replaced once a direct one works.
+            let onion = onion.filter(|_| links.is_empty());
+            let mut addresses = Vec::new();
+            if !links.iter().any(|link| link.direct) {
+                let route = self.routes.get(&peer);
+                let known = route.map(|r| r.fixed.iter().chain(&r.found).copied());
+                addresses.extend(known.into_iter().flatten());
+            }
+            if addresses.is_empty() && onion.is_none() {
                 continue;
-            };
-            let addresses: Vec<_> = route.fixed.iter().chain(&route.found).copied().collect();
-            if connected || route.calling || route.next_try > now || addresses.is_empty() {
+            }
+            let route = self.routes.entry(peer).or_default();
+            if route.calling || route.next_try > now {
                 continue;
             }
             route.calling = true;
             let id = self.new_link_id();
             let internal = self.internal.clone();
-            let (identity, contact) = (identity.clone(), contact.clone());
+            let (identity, keys) = (identity.clone(), contact.keys.clone());
             tokio::spawn(async move {
                 for address in addresses {
-                    match call(address, &identity.key, &contact).await {
+                    match call(address, &identity.key, &keys).await {
                         Ok((reader, writer)) => {
-                            return serve(peer, id, reader, writer, internal).await;
+                            return serve(peer, id, true, reader, writer, internal).await;
                         }
-                        Err(err) => debug!("could not reach a contact: {err}"),
+                        Err(err) => debug!("could not reach a contact directly: {err}"),
+                    }
+                }
+                if let Some((onion, socks)) = onion {
+                    match call_onion(&onion, socks, &identity.key, &keys).await {
+                        Ok((reader, writer)) => {
+                            return serve(peer, id, false, reader, writer, internal).await;
+                        }
+                        Err(err) => debug!("could not reach a contact over Tor: {err}"),
                     }
                 }
                 let _ = internal.send(Internal::CallFailed(peer)).await;
@@ -426,7 +604,7 @@ impl Manager {
         };
         let now = unix_time();
         for contact in &identity.contacts {
-            let key = DiscoveryKey::new(contact);
+            let key = DiscoveryKey::new(&contact.keys);
             let mut found: Vec<_> = self
                 .services
                 .values()
@@ -435,7 +613,7 @@ impl Manager {
                 .collect();
             found.sort_unstable();
             found.dedup();
-            let peer = contact.fingerprint();
+            let peer = contact.keys.fingerprint();
             if found.is_empty() && !self.routes.contains_key(&peer) {
                 continue;
             }
@@ -467,16 +645,38 @@ async fn call(
     timeout(HANDSHAKE_TIMEOUT, link::call(stream, key, contact)).await?
 }
 
+async fn call_onion(
+    onion: &str,
+    socks: SocketAddr,
+    key: &ChannelKey,
+    contact: &PeerKeys,
+) -> Result<Halves<Socks5Stream<TcpStream>>, LinkError> {
+    // Tor resolves the name. A different user name per contact makes it use
+    // separate paths, so that nobody can tell our contacts belong together.
+    let isolation = contact.fingerprint().to_string();
+    let connect = Socks5Stream::connect_with_password(socks, (onion, ONION_PORT), &isolation, "x");
+    let stream = timeout(TOR_CONNECT_TIMEOUT, connect)
+        .await?
+        .map_err(io::Error::other)?;
+    timeout(HANDSHAKE_TIMEOUT, link::call(stream, key, contact)).await?
+}
+
 /// Run an established connection until it ends.
 async fn serve<S: Stream>(
     peer: Fingerprint,
     id: LinkId,
+    direct: bool,
     reader: Reader<S>,
     writer: Writer<S>,
     internal: mpsc::Sender<Internal>,
 ) {
     let (queue, queued) = mpsc::unbounded_channel();
-    let linked = Internal::Linked { peer, id, queue };
+    let linked = Internal::Linked {
+        peer,
+        id,
+        queue,
+        direct,
+    };
     if internal.send(linked).await.is_err() {
         return;
     }

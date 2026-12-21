@@ -13,7 +13,7 @@ use std::{
 use gl_crypto::{
     Card, Fingerprint, Identity, KdfParams, UnlockKey, create_keystore, random, unlock_keystore,
 };
-use gl_net::{NetEvent, NetIdentity};
+use gl_net::{NetContact, NetEvent, NetIdentity, NetTor, TorStatus, valid_bridge};
 use gl_proto::{Content, Envelope, Frame, MediaInfo, MediaKind, Packet};
 use gl_store::{
     Body, Contact, ContactId, ContactSource, Group, GroupKey, Message, MessageKey, NewContact,
@@ -24,9 +24,11 @@ use tracing::{debug, warn};
 use crate::{CoreError, Event, work::Work};
 
 /// Unconfirmed packets allowed per contact.
-const WINDOW: u32 = 8;
-/// First wait for a confirmation; doubles with every attempt.
-const ACK_TIMEOUT_SECS: u64 = 20;
+const WINDOW: u32 = 4;
+/// First wait for a confirmation; doubles with every attempt. Long enough for a
+/// window of attachment chunks over a slow Tor path. A lost connection is
+/// noticed sooner, and then everything is sent again at once.
+const ACK_TIMEOUT_SECS: u64 = 60;
 const ACK_TIMEOUT_MAX_SECS: u64 = 300;
 const PURGE_EVERY_SECS: u64 = 10;
 /// A new prekey is made weekly. Messages that opened a conversation become
@@ -51,6 +53,9 @@ pub struct Engine {
     announced: HashMap<ContactId, u64>,
     events: Vec<Event>,
     outgoing: Vec<(Fingerprint, Vec<u8>)>,
+    /// Contacts to call because something is waiting for them.
+    calls: BTreeSet<Fingerprint>,
+    tor_status: TorStatus,
     network_changed: bool,
     /// Copy of the setting, so expired messages are deleted while locked.
     keep_secs: Option<u64>,
@@ -74,6 +79,8 @@ impl Engine {
             announced: HashMap::new(),
             events: Vec::new(),
             outgoing: Vec::new(),
+            calls: BTreeSet::new(),
+            tor_status: TorStatus::Off,
             network_changed: false,
             keep_secs: None,
             next_purge: 0,
@@ -118,6 +125,10 @@ impl Engine {
                     self.events.push(Event::Presence(id, false));
                 }
             }
+            NetEvent::Tor(status) => {
+                self.tor_status = status.clone();
+                self.events.push(Event::Tor(status));
+            }
             NetEvent::Packet(_, packet) if self.user.is_none() => {
                 // Not confirmed, so the sender keeps it if we have no room.
                 self.store.push_pending(&packet)?;
@@ -141,6 +152,11 @@ impl Engine {
         std::mem::take(&mut self.events)
     }
 
+    /// Contacts worth calling now, since the last call.
+    pub fn take_calls(&mut self) -> BTreeSet<Fingerprint> {
+        std::mem::take(&mut self.calls)
+    }
+
     /// The network's new view of who we are, if it changed since the last call.
     pub fn take_network_change(&mut self) -> Option<Option<NetIdentity>> {
         if !std::mem::take(&mut self.network_changed) {
@@ -148,10 +164,21 @@ impl Engine {
         }
         Some(self.user.as_ref().and_then(|user| {
             let direct = self.store.contacts().ok()?.filter(|c| is_direct(c));
+            let settings = self.store.settings().ok()?;
+            let onion = user.identity.onion().filter(|_| settings.tor);
             Some(NetIdentity {
                 key: user.identity.channel_key(),
                 me: user.identity.keys(),
-                contacts: direct.map(|c| c.keys.clone()).collect(),
+                contacts: direct
+                    .map(|c| NetContact {
+                        keys: c.keys.clone(),
+                        onion: c.info.onion.clone(),
+                    })
+                    .collect(),
+                tor: onion.map(|onion| NetTor {
+                    onion,
+                    bridges: settings.bridges,
+                }),
             })
         }))
     }
@@ -179,7 +206,7 @@ impl Engine {
             return Err(CoreError::NotAllowed("there already is an identity"));
         }
         let identity = Identity::generate(name.trim());
-        Card::export(&identity, None).map_err(|_| CoreError::Invalid("name"))?;
+        Card::export(&identity, true).map_err(|_| CoreError::Invalid("name"))?;
         let (blob, unlock) = create_keystore(&identity, passphrase, params)?;
         self.store.unlock(identity.at_rest_keys())?;
         let settings = Settings {
@@ -201,7 +228,10 @@ impl Engine {
         }
         let blob = self.store.load_keystore()?;
         let blob = blob.ok_or(CoreError::NotAllowed("there is no identity yet"))?;
-        let (identity, unlock) = unlock_keystore(&blob, passphrase)?;
+        let (mut identity, unlock) = unlock_keystore(&blob, passphrase)?;
+        if identity.ensure_onion() {
+            self.store.save_keystore(&unlock.seal(&identity)?)?;
+        }
         self.store.unlock(identity.at_rest_keys())?;
         self.user = Some(User { identity, unlock });
         self.after_unlock()
@@ -255,6 +285,7 @@ impl Engine {
         self.user = None;
         self.network_changed = true;
         self.outgoing.clear();
+        self.calls.clear();
         self.announced.clear();
         self.keep_secs = None;
         self.events.push(Event::Wiped);
@@ -272,7 +303,7 @@ impl Engine {
 
     /// Our contact card, to give to others.
     pub fn my_card(&self) -> Result<String, CoreError> {
-        Ok(Card::export(self.me()?, None)?)
+        Ok(Card::export(self.me()?, self.store.settings()?.tor)?)
     }
 
     /// The number others see when they verify us.
@@ -300,7 +331,7 @@ impl Engine {
             return result;
         }
         for peer in self.online.clone() {
-            self.show_keys(peer)?;
+            self.show_card(peer)?;
         }
         Ok(())
     }
@@ -322,6 +353,32 @@ impl Engine {
         self.tick()
     }
 
+    /// How Tor is doing.
+    pub fn tor_status(&self) -> &TorStatus {
+        &self.tor_status
+    }
+
+    /// Turn Tor on or off and choose the bridges to use, as given by the Tor
+    /// Project.
+    pub fn set_tor(&mut self, on: bool, bridges: Vec<String>) -> Result<(), CoreError> {
+        let mut settings = self.store.settings()?;
+        settings.tor = on;
+        settings.bridges = bridges
+            .iter()
+            .map(|b| b.trim().trim_start_matches("Bridge ").trim().to_owned())
+            .collect();
+        if !settings.bridges.iter().all(|b| valid_bridge(b)) {
+            return Err(CoreError::Invalid("bridge"));
+        }
+        self.store.save_settings(&settings)?;
+        self.network_changed = true;
+        // Contacts learn whether our onion address works.
+        for peer in self.online.clone() {
+            self.show_card(peer)?;
+        }
+        Ok(())
+    }
+
     // ---- contacts ----
 
     /// Everyone we know, including people only known from groups.
@@ -340,7 +397,8 @@ impl Engine {
         contact.is_ok_and(|c| self.online.contains(&c.keys.fingerprint()))
     }
 
-    /// Add someone from their card. They must add us too.
+    /// Add someone from their card. They must add us too. For someone we already
+    /// have, this updates their address.
     pub fn add_contact(&mut self, card: &str) -> Result<ContactId, CoreError> {
         let card = Card::import(card)?;
         if card.keys.same_identity(&self.me()?.keys()) {
@@ -365,7 +423,20 @@ impl Engine {
                 self.store.update_contact(id, info)?;
                 id
             }
-            Some((_, ContactSource::Direct)) => return Err(StoreError::DuplicateContact.into()),
+            Some((id, ContactSource::Direct)) => {
+                let old = self.store.contact(id)?;
+                let newer = card.keys.bundle().prekey_id >= old.keys.bundle().prekey_id;
+                if !newer || info.onion.is_none() || info.onion == old.info.onion {
+                    return Err(StoreError::DuplicateContact.into());
+                }
+                let updated = NewContact {
+                    bundle: info.bundle,
+                    onion: info.onion,
+                    ..old.info.clone()
+                };
+                self.store.update_contact(id, updated)?;
+                id
+            }
         };
         self.network_changed = true;
         self.events.push(Event::ContactChanged(id));
@@ -556,6 +627,8 @@ impl Engine {
     ) -> Result<T, CoreError> {
         let me = &self.user.as_ref().ok_or(CoreError::Locked)?.identity;
         let mut events = Vec::new();
+        let mut wanted = BTreeSet::new();
+        let mut network_changed = false;
         let value = self.store.atomic(|store| {
             f(&mut Work {
                 store,
@@ -563,9 +636,17 @@ impl Engine {
                 now: self.now,
                 events: &mut events,
                 announced: &mut self.announced,
+                wanted: &mut wanted,
+                network_changed: &mut network_changed,
             })
         })?;
         self.events.append(&mut events);
+        self.network_changed |= network_changed;
+        for id in wanted {
+            let peer = self.store.contact(id).map(|c| c.keys.fingerprint());
+            self.calls
+                .extend(peer.ok().filter(|p| !self.online.contains(p)));
+        }
         self.flush()?;
         Ok(value)
     }
@@ -575,18 +656,18 @@ impl Engine {
         if let Some(id) = self.contact_with(peer) {
             self.store.retry_now(id, self.now)?;
             self.events.push(Event::Presence(id, true));
-            self.show_keys(peer)?;
+            self.show_card(peer)?;
         }
         Ok(())
     }
 
     /// Make sure a connected contact has our current keys. Without this, two
     /// people who have not met for long could each hold only keys the other
-    /// has already deleted.
-    fn show_keys(&mut self, peer: Fingerprint) -> Result<(), CoreError> {
+    /// has already deleted. It also tells them our onion address.
+    fn show_card(&mut self, peer: Fingerprint) -> Result<(), CoreError> {
         if self.contact_with(peer).is_some() {
-            let keys = Packet::Keys(self.me()?.bundle()?);
-            self.outgoing.push((peer, keys.encode()?));
+            let card = Card::sign(self.me()?, self.store.settings()?.tor)?;
+            self.outgoing.push((peer, Packet::Card(card).encode()?));
         }
         Ok(())
     }

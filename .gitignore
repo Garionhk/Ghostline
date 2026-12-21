@@ -5,3 +5,5 @@
 /.gl-data*/
 # tauri generated
 crates/gl-app/gen/
+# ready-to-run copies, including third-party programs
+/dist/

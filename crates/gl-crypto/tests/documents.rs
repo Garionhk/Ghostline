@@ -12,14 +12,10 @@ const FAST: KdfParams = KdfParams {
     lanes: 1,
 };
 
-fn onion() -> String {
-    format!("{}.onion", "a2".repeat(28))
-}
-
 #[test]
 fn card_round_trip() {
     let id = Identity::generate("小明 🦊");
-    let text = Card::export(&id, Some(&onion())).unwrap();
+    let text = Card::export(&id, true).unwrap();
     assert!(text.starts_with("GL1:"));
     // Must stay comfortably scannable as a QR code.
     assert!(text.len() < 700, "{}", text.len());
@@ -29,13 +25,15 @@ fn card_round_trip() {
         let card = Card::import(form).unwrap();
         assert_eq!(card.name, "小明 🦊");
         assert_eq!(card.keys, id.keys());
-        assert_eq!(card.onion, Some(onion()));
+        assert_eq!(card.onion.as_deref(), Some(id.onion().unwrap().address()));
     }
+    let without = Card::import(&Card::export(&id, false).unwrap()).unwrap();
+    assert_eq!(without.onion, None);
 }
 
 #[test]
 fn any_change_to_a_card_is_rejected() {
-    let text = Card::export(&Identity::generate("Ann"), None).unwrap();
+    let text = Card::export(&Identity::generate("Ann"), false).unwrap();
     for i in 0..text.len() {
         let mut bytes = text.clone().into_bytes();
         bytes[i] = if bytes[i] == b'A' { b'B' } else { b'A' };
@@ -56,13 +54,9 @@ fn any_change_to_a_card_is_rejected() {
 fn deceptive_cards_cannot_be_made() {
     for name in ["", "  ", "a\nb", "abc\u{202E}gpj.exe", &"x".repeat(256)] {
         assert_eq!(
-            Card::export(&Identity::generate(name), None),
+            Card::export(&Identity::generate(name), false),
             Err(CryptoError::BadCard)
         );
-    }
-    let id = Identity::generate("Ann");
-    for address in ["evil.com", "short.onion", &onion().to_uppercase()] {
-        assert!(Card::export(&id, Some(address)).is_err());
     }
 }
 
@@ -159,13 +153,13 @@ fn keystore_round_trip_and_wrong_passphrase() {
     );
 
     // Saving changes while unlocked needs no passphrase.
-    id.set_onion_key(b"onion secret".to_vec());
     id.rotate_prekey(1);
     let blob = unlock.seal(&id).unwrap();
     let (opened, _) = unlock_keystore(&blob, "正確 passphrase").unwrap();
     assert_eq!(opened.keys(), id.keys());
     assert_eq!(opened.name(), "Ann");
-    assert_eq!(opened.onion_key(), Some(&b"onion secret"[..]));
+    assert_eq!(opened.onion(), id.onion());
+    assert!(!id.ensure_onion());
 }
 
 #[test]
@@ -245,12 +239,10 @@ fn discovery_tags_rotate_and_identify() {
 
 #[test]
 fn secrets_are_not_printed() {
-    let mut id = Identity::generate("Ann");
-    id.set_onion_key(b"onion secret".to_vec());
+    let id = Identity::generate("Ann");
     let (_, unlock) = create_keystore(&id, "p", FAST).unwrap();
     let printed = format!("{id:?} {unlock:?} {:?}", id.at_rest_keys());
     assert_eq!(printed.matches("(..)").count(), 4, "{printed}");
-    assert!(!printed.contains("onion"));
 }
 
 proptest! {

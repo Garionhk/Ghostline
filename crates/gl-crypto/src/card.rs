@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use gl_proto::{CARD_PREFIX, CardBody, KeyBundle, MAX_NAME_LEN, Signed, from_bytes, to_bytes};
 
-use crate::{CryptoError, Identity, PeerKeys, identity::verify};
+use crate::{CryptoError, Identity, PeerKeys, identity::verify, onion::valid_onion};
 
 const CARD_LABEL: &str = "sign/card";
 const MAX_CARD_TEXT: usize = 4096;
@@ -22,18 +22,24 @@ pub struct Card {
 }
 
 impl Card {
-    /// Create the text form of our own card (`GL1:...`).
-    pub fn export(identity: &Identity, onion: Option<&str>) -> Result<String, CryptoError> {
+    /// Sign our own card. Leave the onion address out if Tor is turned off.
+    pub fn sign(identity: &Identity, with_onion: bool) -> Result<Signed<CardBody>, CryptoError> {
+        let onion = identity.onion().filter(|_| with_onion);
         let body = CardBody {
             name: identity.name().to_owned(),
             bundle: identity.bundle()?,
-            onion: onion.map(str::to_owned),
+            onion: onion.map(|key| key.address().to_owned()),
         };
         if !valid(&body) {
             return Err(CryptoError::BadCard);
         }
-        let signed = to_bytes(&identity.sign(CARD_LABEL, &body)?)?;
-        Ok(format!("{CARD_PREFIX}{}", URL_SAFE_NO_PAD.encode(signed)))
+        identity.sign(CARD_LABEL, &body)
+    }
+
+    /// Our own card as text (`GL1:...`).
+    pub fn export(identity: &Identity, with_onion: bool) -> Result<String, CryptoError> {
+        let bytes = to_bytes(&Self::sign(identity, with_onion)?)?;
+        Ok(format!("{CARD_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
     }
 
     /// Parse and verify a card. Whitespace, such as line breaks added by a mail
@@ -47,10 +53,14 @@ impl Card {
         let bytes = URL_SAFE_NO_PAD
             .decode(encoded)
             .map_err(|_| CryptoError::BadCard)?;
-        let signed: Signed<CardBody> = from_bytes(&bytes).map_err(|_| CryptoError::BadCard)?;
+        Self::verify(&from_bytes(&bytes).map_err(|_| CryptoError::BadCard)?)
+    }
+
+    /// Verify a card received in binary form.
+    pub fn verify(signed: &Signed<CardBody>) -> Result<Self, CryptoError> {
         let claimed = signed.peek().map_err(|_| CryptoError::BadCard)?;
         let keys = PeerKeys::verify(&claimed.bundle)?;
-        let body = verify(CARD_LABEL, &keys.bundle().verify_key, &signed)?;
+        let body = verify(CARD_LABEL, &keys.bundle().verify_key, signed)?;
         if !valid(&body) {
             return Err(CryptoError::BadCard);
         }
@@ -75,11 +85,4 @@ pub fn valid_name(name: &str) -> bool {
             || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
     };
     !name.trim().is_empty() && name.len() <= MAX_NAME_LEN && !name.chars().any(deceptive)
-}
-
-fn valid_onion(address: &str) -> bool {
-    let base32 = |b: u8| matches!(b, b'a'..=b'z' | b'2'..=b'7');
-    address
-        .strip_suffix(".onion")
-        .is_some_and(|host| host.len() == 56 && host.bytes().all(base32))
 }

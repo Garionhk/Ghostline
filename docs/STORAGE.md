@@ -9,6 +9,7 @@ Implemented in `gl-store`. Encryption is described in [PROTOCOL.md](PROTOCOL.md)
 | `ghostline.sqlite3` | Database |
 | `ghostline.sqlite3-journal` | Exists only while a change is being written |
 | `attachments/<random name>` | One encrypted attachment each |
+| `tor/` | State of the `tor` program, such as the relays it uses to enter the network. Not encrypted, but holds nothing about you or your contacts |
 
 Only one Ghostline can use a data folder at a time. This is a security rule: two
 copies would reuse message keys. For the same reason, **do not restore an old copy
@@ -71,5 +72,5 @@ one *and* the passphrase can read it.
 
 `Store::wipe` works while locked. It destroys the key store first, so the rest is
 unreadable even if the process is stopped right after, then overwrites and removes
-the database and attachments. If a backup of the key store exists, someone who also
+the database, attachments and Tor state. If a backup of the key store exists, someone who also
 has the passphrase and a backup of the data can still read that backup.

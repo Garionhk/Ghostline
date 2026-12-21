@@ -1,0 +1,556 @@
+//! Runs the `tor` program and publishes our onion service.
+//!
+//! Tor is told everything over its standard input and a control connection, so
+//! nothing about us is written to its configuration or command line. It exits
+//! by itself if Ghostline crashes.
+
+use std::{
+    collections::VecDeque,
+    env, fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use gl_crypto::OnionKey;
+use gl_proto::ONION_PORT;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    process::{Child, Command},
+    sync::watch,
+    time::{MissedTickBehavior, interval, sleep, timeout},
+};
+use tracing::{debug, info, warn};
+
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const RESTART_MIN: Duration = Duration::from_secs(5);
+const RESTART_MAX: Duration = Duration::from_secs(300);
+const CONTROL_FILE: &str = "control";
+const COOKIE_FILE: &str = "control_auth_cookie";
+
+/// The programs needed for Tor and where they keep their state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorProgram {
+    /// The `tor` program.
+    pub tor: PathBuf,
+    /// `lyrebird` or `obfs4proxy`, for disguised bridges.
+    pub transports: Option<PathBuf>,
+    /// Folder for tor's own data.
+    pub data_dir: PathBuf,
+}
+
+impl TorProgram {
+    /// Look for tor next to Ghostline, on the `PATH` and in Tor Browser.
+    pub fn find(data_dir: PathBuf) -> Option<Self> {
+        let beside = env::current_exe().ok()?.parent()?.join("tor");
+        let mut places = vec![beside];
+        places.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        if cfg!(windows) {
+            for base in ["USERPROFILE", "LOCALAPPDATA"] {
+                let base = PathBuf::from(env::var_os(base).unwrap_or_default());
+                let browser = "Tor Browser/Browser/TorBrowser/Tor";
+                places.push(base.join("Desktop").join(browser));
+                places.push(base.join(browser));
+            }
+        } else {
+            places.push("/opt/homebrew/bin".into());
+            places.push("/usr/local/bin".into());
+            places.push("/Applications/Tor Browser.app/Contents/MacOS/Tor".into());
+        }
+        let name = program("tor");
+        let tor = places.iter().map(|p| p.join(&name)).find(|p| p.is_file())?;
+        Some(Self::at(tor, data_dir))
+    }
+
+    /// Use this `tor`.
+    pub fn at(tor: PathBuf, data_dir: PathBuf) -> Self {
+        let dir = tor.parent().unwrap_or(Path::new(""));
+        let mut places = vec![
+            dir.join("pluggable_transports"),
+            dir.join("PluggableTransports"),
+            dir.to_owned(),
+        ];
+        places.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        let find = |name| {
+            let mut found = places.iter().map(|p| p.join(program(name)));
+            found.find(|p| p.is_file())
+        };
+        Self {
+            transports: find("lyrebird").or_else(|| find("obfs4proxy")),
+            tor,
+            data_dir,
+        }
+    }
+}
+
+fn program(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
+/// How Tor is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorStatus {
+    /// Turned off or not needed.
+    Off,
+    /// The `tor` program was not found.
+    Missing,
+    /// Connecting to the Tor network, in percent.
+    Starting(u8),
+    /// Contacts can be reached and can reach us.
+    Ready,
+    /// Something went wrong; it will be tried again.
+    Failed(String),
+}
+
+/// What the rest of the network wants from Tor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Wish {
+    /// Run, using these bridges if any.
+    pub(crate) bridges: Option<Vec<String>>,
+    /// Publish this onion service.
+    pub(crate) onion: Option<OnionKey>,
+    /// Destroy tor's data once it has stopped.
+    pub(crate) erase: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    pub(crate) status: TorStatus,
+    /// Where to reach the SOCKS proxy, once ready.
+    pub(crate) socks: Option<SocketAddr>,
+}
+
+impl State {
+    pub(crate) fn new(status: TorStatus) -> Self {
+        Self {
+            status,
+            socks: None,
+        }
+    }
+}
+
+/// Whether a bridge line is safe to put into tor's configuration.
+pub fn valid_bridge(line: &str) -> bool {
+    !line.trim().is_empty() && line.len() <= 2000 && !line.chars().any(char::is_control)
+}
+
+type Failure = String;
+
+/// Keep tor in the wished-for state until the sender of `wish` is gone.
+pub(crate) async fn supervise(
+    program: TorProgram,
+    listener: u16,
+    mut wish: watch::Receiver<Wish>,
+    state: watch::Sender<State>,
+) {
+    let mut delay = RESTART_MIN;
+    loop {
+        let wanted = wish.borrow_and_update().clone();
+        let Some(bridges) = wanted.bridges else {
+            if wanted.erase && program.data_dir.exists() {
+                // Tor may need a moment to let go of its files.
+                for _ in 0..20 {
+                    if fs::remove_dir_all(&program.data_dir).is_ok() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+            state.send_replace(State::new(TorStatus::Off));
+            if wish.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        state.send_replace(State::new(TorStatus::Starting(0)));
+        match run(&program, &bridges, listener, &mut wish, &state).await {
+            Ok(()) if wish.has_changed().is_err() => return,
+            Ok(()) => delay = RESTART_MIN,
+            Err(err) => {
+                warn!("tor: {err}");
+                if state.borrow().socks.is_some() {
+                    delay = RESTART_MIN; // it had worked
+                }
+                state.send_replace(State::new(TorStatus::Failed(err)));
+                tokio::select! {
+                    () = sleep(delay) => {}
+                    changed = wish.changed() => if changed.is_err() { return },
+                }
+                delay = (delay * 2).min(RESTART_MAX);
+            }
+        }
+    }
+}
+
+/// Run tor once. Returns `Ok` when it was stopped because the wish changed.
+async fn run(
+    program: &TorProgram,
+    bridges: &[String],
+    listener: u16,
+    wish: &mut watch::Receiver<Wish>,
+    state: &watch::Sender<State>,
+) -> Result<(), Failure> {
+    let config = configuration(program, bridges)?;
+    prepare_dir(&program.data_dir).map_err(|err| format!("cannot use its folder: {err}"))?;
+    let (mut child, log) = launch(program, &config)
+        .await
+        .map_err(|err| format!("cannot start {}: {err}", program.tor.display()))?;
+
+    let result = tokio::select! {
+        status = child.wait() => Err(match status {
+            Ok(status) => format!("stopped unexpectedly ({status}): {}", last_words(&log)),
+            Err(err) => err.to_string(),
+        }),
+        result = operate(program, bridges, listener, wish, state) => {
+            result.map_err(|err| format!("{err}: {}", last_words(&log)))
+        }
+    };
+    // The control connection is closed now, which makes tor exit.
+    if timeout(STOP_TIMEOUT, child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+    result
+}
+
+fn last_words(log: &Mutex<VecDeque<String>>) -> String {
+    let log = log.lock().expect("no panics while locked");
+    log.iter().cloned().collect::<Vec<_>>().join(" | ")
+}
+
+fn prepare_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    for stale in [CONTROL_FILE, COOKIE_FILE] {
+        match fs::remove_file(dir.join(stale)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Tor runs inside its data folder and gets only relative paths: on Windows it
+/// cannot handle absolute ones with, for example, Chinese characters.
+fn configuration(program: &TorProgram, bridges: &[String]) -> Result<String, Failure> {
+    let mut lines = vec![
+        "DataDirectory .".to_owned(),
+        "SocksPort auto".into(),
+        "ControlPort auto".into(),
+        format!("ControlPortWriteToFile {CONTROL_FILE}"),
+        "CookieAuthentication 1".into(),
+        format!("__OwningControllerProcess {}", std::process::id()),
+        "Log notice stdout".into(),
+        "AvoidDiskWrites 1".into(),
+    ];
+    if !bridges.is_empty() {
+        lines.push("UseBridges 1".into());
+    }
+    let mut transports = Vec::new();
+    for bridge in bridges {
+        if !valid_bridge(bridge) {
+            return Err("a bridge line is not usable".into());
+        }
+        lines.push(format!("Bridge {}", bridge.trim()));
+        let first = bridge.split_whitespace().next().unwrap_or_default();
+        // Plain bridges start with their address.
+        if !first.contains([':', '.']) && !transports.contains(&first) {
+            transports.push(first);
+        }
+    }
+    if !transports.is_empty() {
+        let Some(path) = &program.transports else {
+            // Connecting without the disguise could endanger the user.
+            return Err("these bridges need the program lyrebird, which was not found".into());
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let prefix = if cfg!(windows) { "" } else { "./" };
+        let transports = transports.join(",");
+        if !transports
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ','))
+        {
+            return Err("a bridge line is not usable".into());
+        }
+        lines.push(format!(
+            "ClientTransportPlugin {transports} exec {prefix}{name}"
+        ));
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
+type Log = Arc<Mutex<VecDeque<String>>>;
+
+async fn launch(program: &TorProgram, config: &str) -> io::Result<(Child, Log)> {
+    // The working directory changes, so relative paths would break.
+    let tor = std::path::absolute(&program.tor)?;
+    let mut command = Command::new(tor);
+    command
+        .args(["-f", "-"])
+        .current_dir(&program.data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(transports) = &program.transports {
+        let transports = std::path::absolute(transports)?;
+        expose_transports(&mut command, &transports, &program.data_dir)?;
+    }
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).await?;
+    }
+    let log = Log::default();
+    if let Some(stdout) = child.stdout.take() {
+        let log = log.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                debug!("tor: {line}");
+                let mut log = log.lock().expect("no panics while locked");
+                if log.len() == 3 {
+                    log.pop_front();
+                }
+                log.push_back(line);
+            }
+        });
+    }
+    Ok((child, log))
+}
+
+/// Tor cannot start a helper whose path contains spaces, so it is given only
+/// the name and finds the program through the `PATH`.
+#[cfg(windows)]
+fn expose_transports(command: &mut Command, path: &Path, _: &Path) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(path).to_owned();
+    let old = env::var_os("PATH").unwrap_or_default();
+    let all = std::iter::once(dir).chain(env::split_paths(&old));
+    command.env("PATH", env::join_paths(all).map_err(io::Error::other)?);
+    Ok(())
+}
+
+/// Tor cannot start a helper whose path contains spaces, so it is given a link
+/// inside its own folder.
+#[cfg(not(windows))]
+fn expose_transports(_: &mut Command, path: &Path, data_dir: &Path) -> io::Result<()> {
+    let link = data_dir.join(path.file_name().unwrap_or_default());
+    match fs::remove_file(&link) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(path, link)
+}
+
+/// Drive a running tor until the wish changes in a way that needs a restart.
+async fn operate(
+    program: &TorProgram,
+    bridges: &[String],
+    listener: u16,
+    wish: &mut watch::Receiver<Wish>,
+    state: &watch::Sender<State>,
+) -> Result<(), Failure> {
+    let mut control = timeout(START_TIMEOUT, Control::connect(&program.data_dir))
+        .await
+        .map_err(|_| "does not respond".to_owned())??;
+    control.send("TAKEOWNERSHIP").await?;
+    let mut published: Option<OnionKey> = None;
+    let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut seconds = 0u32;
+    loop {
+        let wanted = wish.borrow_and_update().clone();
+        if wanted.bridges.as_deref() != Some(bridges) {
+            return Ok(());
+        }
+        if wanted.onion != published {
+            if let Some(old) = published.take() {
+                let id = old.address().trim_end_matches(".onion").to_owned();
+                control.send(&format!("DEL_ONION {id}")).await?;
+            }
+            if let Some(onion) = wanted.onion {
+                control.publish(&onion, listener).await?;
+                published = Some(onion);
+            }
+        }
+        tokio::select! {
+            changed = wish.changed() => if changed.is_err() { return Ok(()) },
+            _ = tick.tick() => {
+                seconds = seconds.wrapping_add(1);
+                let ready = state.borrow().socks.is_some();
+                if !ready {
+                    let percent = control.progress().await?;
+                    if percent == 100 {
+                        let socks = Some(control.socks().await?);
+                        info!("connected to the Tor network");
+                        state.send_replace(State { status: TorStatus::Ready, socks });
+                    } else {
+                        let status = TorStatus::Starting(percent);
+                        state.send_if_modified(|state| {
+                            let changed = state.status != status;
+                            state.status = status;
+                            changed
+                        });
+                    }
+                } else if seconds.is_multiple_of(30) {
+                    // Notice a tor that hangs.
+                    control.progress().await?;
+                }
+            }
+        }
+    }
+}
+
+/// Tor's control connection.
+struct Control {
+    lines: tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
+}
+
+impl Control {
+    async fn connect(dir: &Path) -> Result<Self, Failure> {
+        let address = loop {
+            // Tor writes a temporary file and renames it, so this is complete.
+            let text = fs::read_to_string(dir.join(CONTROL_FILE)).unwrap_or_default();
+            if let Some(address) = text.trim().strip_prefix("PORT=") {
+                break address.parse::<SocketAddr>().map_err(text_of)?;
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+        let stream = TcpStream::connect(address).await.map_err(text_of)?;
+        let (reader, writer) = stream.into_split();
+        let mut control = Self {
+            lines: BufReader::new(reader).lines(),
+            writer,
+        };
+        let cookie = fs::read(dir.join(COOKIE_FILE)).map_err(text_of)?;
+        let cookie: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
+        control.send(&format!("AUTHENTICATE {cookie}")).await?;
+        Ok(control)
+    }
+
+    /// Send a command and return the lines of the reply without their codes.
+    async fn send(&mut self, command: &str) -> Result<Vec<String>, Failure> {
+        let name = command.split(' ').next().unwrap_or_default().to_owned();
+        let exchange = async {
+            let line = zeroize::Zeroizing::new(format!("{command}\r\n"));
+            self.writer
+                .write_all(line.as_bytes())
+                .await
+                .map_err(text_of)?;
+            let mut reply = Vec::new();
+            loop {
+                let line = self.lines.next_line().await.map_err(text_of)?;
+                let line = line.ok_or("closed the control connection")?;
+                let (Some(code), Some(kind), Some(text)) =
+                    (line.get(..3), line.get(3..4), line.get(4..))
+                else {
+                    return Err(format!("unexpected reply to {name}"));
+                };
+                if code != "250" {
+                    return Err(format!("refused {name}: {text}"));
+                }
+                reply.push(text.to_owned());
+                if kind == " " {
+                    return Ok(reply);
+                }
+            }
+        };
+        timeout(REPLY_TIMEOUT, exchange)
+            .await
+            .map_err(|_| format!("did not answer {name}"))?
+    }
+
+    async fn publish(&mut self, onion: &OnionKey, listener: u16) -> Result<(), Failure> {
+        let command = zeroize::Zeroizing::new(format!(
+            "ADD_ONION ED25519-V3:{} Flags=DiscardPK Port={ONION_PORT},127.0.0.1:{listener}",
+            onion.secret()
+        ));
+        let reply = self.send(&command).await?;
+        let id = reply
+            .iter()
+            .find_map(|line| line.strip_prefix("ServiceID="));
+        if id != onion.address().strip_suffix(".onion") {
+            return Err("published a different address than expected".into());
+        }
+        info!("onion service published");
+        Ok(())
+    }
+
+    async fn info(&mut self, key: &str) -> Result<String, Failure> {
+        let reply = self.send(&format!("GETINFO {key}")).await?;
+        let value = reply.first().and_then(|line| line.strip_prefix(key));
+        let value = value.and_then(|v| v.strip_prefix('='));
+        Ok(value.ok_or("unexpected reply to GETINFO")?.to_owned())
+    }
+
+    async fn progress(&mut self) -> Result<u8, Failure> {
+        let phase = self.info("status/bootstrap-phase").await?;
+        let percent = phase
+            .split(' ')
+            .find_map(|word| word.strip_prefix("PROGRESS="));
+        Ok(percent.and_then(|p| p.parse().ok()).unwrap_or(0))
+    }
+
+    async fn socks(&mut self) -> Result<SocketAddr, Failure> {
+        let listeners = self.info("net/listeners/socks").await?;
+        let first = listeners.split(' ').next().unwrap_or_default();
+        first.trim_matches('"').parse().map_err(text_of)
+    }
+}
+
+fn text_of(err: impl std::fmt::Display) -> Failure {
+    err.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(transports: Option<&str>) -> TorProgram {
+        TorProgram {
+            tor: "tor".into(),
+            transports: transports.map(Into::into),
+            data_dir: "data".into(),
+        }
+    }
+
+    fn config(transports: Option<&str>, bridges: &[&str]) -> Result<String, Failure> {
+        let bridges: Vec<_> = bridges.iter().map(|b| (*b).to_owned()).collect();
+        configuration(&program(transports), &bridges)
+    }
+
+    #[test]
+    fn bridges_are_configured() {
+        let plain = config(None, &["1.2.3.4:443 ABCD"]).unwrap();
+        assert!(plain.contains("\nUseBridges 1\nBridge 1.2.3.4:443 ABCD\n"));
+        assert!(!plain.contains("Plugin"));
+        let lines = ["obfs4 1.2.3.4:5 A", "webtunnel x B", "obfs4 1.2.3.4:6 C"];
+        let disguised = config(Some("a folder/lyrebird"), &lines).unwrap();
+        let expected = if cfg!(windows) { "" } else { "./" };
+        let plugin = format!("ClientTransportPlugin obfs4,webtunnel exec {expected}lyrebird\n");
+        assert!(disguised.ends_with(&plugin), "{disguised}");
+        assert!(!config(None, &[]).unwrap().contains("Bridge"));
+    }
+
+    #[test]
+    fn unsafe_or_impossible_bridges_are_refused() {
+        // Never fall back to a connection without the disguise.
+        assert!(config(None, &["obfs4 1.2.3.4:5 A"]).is_err());
+        for bad in ["a:1\nSocksPort 0.0.0.0:1", "", "ob$fs 1.2.3.4:5"] {
+            assert!(config(Some("lyrebird"), &[bad]).is_err(), "{bad:?}");
+        }
+    }
+}

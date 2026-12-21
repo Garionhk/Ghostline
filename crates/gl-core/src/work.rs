@@ -1,10 +1,13 @@
 //! Changes made inside one storage transaction: queueing messages and
 //! processing received ones.
 
-use std::{collections::HashMap, io::Read};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::Read,
+};
 
-use gl_crypto::{CryptoError, Identity, PeerKeys, random};
-use gl_proto::{Content, Envelope, Frame, KeyBundle, MsgId, Packet, Signed};
+use gl_crypto::{Card, CryptoError, Identity, PeerKeys, random};
+use gl_proto::{CardBody, Content, Envelope, Frame, KeyBundle, MsgId, Packet, Signed};
 use gl_store::{
     Body, ChunkOutcome, ContactId, Known, MessageKey, NewMessage, NewOutboxEntry, OutboxItem,
     PendingFrame, Status, Store, StoreError, Thread,
@@ -27,6 +30,9 @@ pub(crate) struct Work<'a> {
     pub(crate) now: u64,
     pub(crate) events: &'a mut Vec<Event>,
     pub(crate) announced: &'a mut HashMap<ContactId, u64>,
+    /// Contacts something was queued for.
+    pub(crate) wanted: &'a mut BTreeSet<ContactId>,
+    pub(crate) network_changed: &'a mut bool,
 }
 
 impl Work<'_> {
@@ -73,6 +79,7 @@ impl Work<'_> {
             item,
         };
         self.store.enqueue(&new, self.now)?;
+        self.wanted.insert(contact);
         Ok(())
     }
 
@@ -182,7 +189,7 @@ impl Work<'_> {
     pub(crate) fn receive(&mut self, from: ContactId, packet: &[u8]) -> Result<(), CoreError> {
         match Packet::decode(packet) {
             Ok(Packet::Frame(frame)) => self.open(from, &frame, None),
-            Ok(Packet::Keys(bundle)) => self.key_update(from, bundle),
+            Ok(Packet::Card(card)) => self.card_update(from, &card),
             Err(err) => {
                 debug!("ignored a packet: {err}");
                 Ok(())
@@ -195,8 +202,8 @@ impl Work<'_> {
         self.store.remove_pending(pending)?;
         let author = match Packet::decode(&pending.bytes) {
             Ok(Packet::Frame(frame)) => frame.from,
-            Ok(Packet::Keys(bundle)) => match PeerKeys::verify(&bundle) {
-                Ok(keys) => keys.bundle().verify_key,
+            Ok(Packet::Card(card)) => match Card::verify(&card) {
+                Ok(card) => card.keys.bundle().verify_key,
                 Err(_) => return Ok(()),
             },
             Err(_) => return Ok(()),
@@ -388,6 +395,26 @@ impl Work<'_> {
             self.events.push(Event::MessageChanged(key));
         }
         Ok(())
+    }
+
+    /// A contact showed us their current card.
+    fn card_update(&mut self, from: ContactId, card: &Signed<CardBody>) -> Result<(), CoreError> {
+        let Ok(card) = Card::verify(card) else {
+            return Ok(());
+        };
+        let contact = self.store.contact(from)?;
+        if !contact.keys.same_identity(&card.keys) {
+            return Ok(());
+        }
+        // The name stays as it is: the user may have changed it, and a contact
+        // must not be able to pose as someone else later.
+        if contact.info.onion != card.onion {
+            let mut info = contact.info.clone();
+            info.onion = card.onion;
+            self.store.update_contact(from, info)?;
+            *self.network_changed = true;
+        }
+        self.update_keys(from, &card.keys, card.bundle)
     }
 
     fn key_update(

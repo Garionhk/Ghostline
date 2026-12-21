@@ -67,11 +67,11 @@ pub(crate) async fn call<S: Stream>(
 pub(crate) async fn answer<'a, S: Stream>(
     stream: S,
     key: &ChannelKey,
-    contacts: &'a [PeerKeys],
+    contacts: impl IntoIterator<Item = &'a PeerKeys>,
 ) -> Result<(&'a PeerKeys, Reader<S>, Writer<S>), LinkError> {
     let (dh_key, reader, mut writer) = shake(stream, Handshake::answer(key)?).await?;
     let peer = contacts
-        .iter()
+        .into_iter()
         .find(|c| c.bundle().dh_key == dh_key)
         .ok_or(LinkError::Stranger)?;
     writer.packet(&[]).await?;

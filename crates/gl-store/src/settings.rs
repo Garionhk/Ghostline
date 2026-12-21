@@ -5,13 +5,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Store, StoreError, messages::damaged};
 
-/// Stored encrypted. New fields are only ever appended, by a migration.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Stored encrypted. When adding a field, keep the old layout below so that
+/// existing data can be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     /// Delete all messages after this many seconds.
     pub keep_secs: Option<u64>,
     /// When our prekey was last replaced, Unix seconds.
     pub prekey_rotated_at: u64,
+    /// Use Tor to reach contacts who are not on the same network.
+    pub tor: bool,
+    /// Bridges to reach the Tor network through.
+    pub bridges: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            keep_secs: None,
+            prekey_rotated_at: 0,
+            tor: true,
+            bridges: Vec::new(),
+        }
+    }
+}
+
+/// Layout before Tor support.
+#[derive(Serialize, Deserialize)]
+struct SettingsV1 {
+    keep_secs: Option<u64>,
+    prekey_rotated_at: u64,
+}
+
+impl From<SettingsV1> for Settings {
+    fn from(old: SettingsV1) -> Self {
+        Self {
+            keep_secs: old.keep_secs,
+            prekey_rotated_at: old.prekey_rotated_at,
+            ..Self::default()
+        }
+    }
 }
 
 impl Store {
@@ -21,10 +54,12 @@ impl Store {
         let sealed: Option<Result<Vec<u8>, _>> = stmt
             .query_row([], |r| Ok(r.get_ref(0)?.as_blob().map(<[u8]>::to_vec)))
             .optional()?;
-        match sealed {
-            Some(sealed) => self.unseal("settings", &sealed.map_err(damaged)?),
-            None => Ok(Settings::default()),
-        }
+        let Some(sealed) = sealed else {
+            return Ok(Settings::default());
+        };
+        let sealed = sealed.map_err(damaged)?;
+        self.unseal("settings", &sealed)
+            .or_else(|_| Ok(self.unseal::<SettingsV1>("settings", &sealed)?.into()))
     }
 
     /// Replace the settings.
@@ -35,5 +70,29 @@ impl Store {
             [sealed],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_tor_are_understood() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let me = gl_crypto::Identity::generate("Me");
+        store.unlock(me.at_rest_keys()).unwrap();
+        let old = SettingsV1 {
+            keep_secs: Some(7),
+            prekey_rotated_at: 1_800_000_000,
+        };
+        let sealed = store.seal("settings", &old).unwrap();
+        let sql = "INSERT INTO settings VALUES (1, ?1)";
+        store.conn.execute(sql, [sealed]).unwrap();
+        let settings = store.settings().unwrap();
+        assert_eq!((settings.keep_secs, settings.tor), (Some(7), true));
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().unwrap(), settings);
     }
 }

@@ -3,8 +3,9 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Write},
+    path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -14,6 +15,8 @@ use tempfile::TempDir;
 
 struct Peer {
     name: &'static str,
+    /// The tor program, if this peer uses Tor.
+    tor: Option<PathBuf>,
     dir: TempDir,
     child: Child,
     stdin: ChildStdin,
@@ -25,7 +28,11 @@ struct Peer {
 
 impl Peer {
     fn new(name: &'static str) -> Self {
-        let mut peer = Self::launch(name, TempDir::new().unwrap());
+        Self::with_tor(name, None)
+    }
+
+    fn with_tor(name: &'static str, tor: Option<PathBuf>) -> Self {
+        let mut peer = Self::launch(name, TempDir::new().unwrap(), tor);
         for line in [name, "passphrase", "passphrase"] {
             peer.say(line);
         }
@@ -33,10 +40,16 @@ impl Peer {
         peer
     }
 
-    fn launch(name: &'static str, dir: TempDir) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ghostline-cli"))
+    fn launch(name: &'static str, dir: TempDir, tor: Option<PathBuf>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ghostline-cli"));
+        match &tor {
+            Some(tor) => command.arg("--tor").arg(tor),
+            None => command.arg("--no-tor"),
+        };
+        let mut child = command
             .args(["--no-discovery", "--loopback", "--data-dir"])
-            .arg(dir.path().join("data"))
+            // Tor on Windows mishandles such names if given an absolute path.
+            .arg(dir.path().join("資料 data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -52,6 +65,7 @@ impl Peer {
         });
         let mut peer = Self {
             name,
+            tor,
             dir,
             stdin: child.stdin.take().unwrap(),
             child,
@@ -69,7 +83,7 @@ impl Peer {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
         let dir = std::mem::replace(&mut self.dir, TempDir::new().unwrap());
-        let mut peer = Self::launch(self.name, dir);
+        let mut peer = Self::launch(self.name, dir, self.tor.clone());
         peer.say("passphrase");
         peer.expect("unlocked");
         peer
@@ -81,7 +95,11 @@ impl Peer {
 
     /// Wait for a line containing `text` and return it.
     fn expect(&mut self, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        self.expect_within(60, text)
+    }
+
+    fn expect_within(&mut self, secs: u64, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             if let Some(i) = self.seen.iter().position(|line| line.contains(text)) {
                 return self.seen.drain(..=i).next_back().unwrap();
@@ -204,4 +222,63 @@ fn group_of_three() {
     bob.expect("group Friends changed");
     bob.say("still here?");
     bob.expect("not a member");
+}
+
+/// Uses the real Tor network. Run with
+/// `GHOSTLINE_TOR=<path of tor> cargo test -p gl-cli -- --ignored --nocapture`
+#[test]
+#[ignore = "needs tor and the internet"]
+fn over_the_tor_network() {
+    let tor = PathBuf::from(env::var_os("GHOSTLINE_TOR").expect("GHOSTLINE_TOR is not set"));
+    let start = Instant::now();
+    let note = |what: &str| eprintln!("{:4}s {what}", start.elapsed().as_secs());
+    let mut ann = Peer::with_tor("Ann", Some(tor.clone()));
+    let mut bob = Peer::with_tor("Bob", Some(tor));
+    ann.expect_within(180, "Tor is connected");
+    bob.expect_within(180, "Tor is connected");
+    note("both connected to the Tor network");
+    introduce(&mut ann, &mut bob);
+    // No address is exchanged besides the onion address in the card.
+    ann.expect_within(300, "Bob is online");
+    bob.expect_within(300, "Ann is online");
+    note("found each other");
+    ann.say("/open 1");
+    bob.say("/open 1");
+    ann.say("over Tor");
+    bob.expect("Ann: over Tor");
+    ann.expect("delivered");
+    note("message delivered");
+
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    let source = ann.dir.path().join("file.bin");
+    fs::write(&source, &data).unwrap();
+    ann.say(&format!("/send {}", source.display()));
+    bob.expect_within(300, "/save");
+    note("3 MB file received");
+
+    // The address survives a restart, and Bob is called without a new card.
+    let mut bob = bob.crash();
+    bob.expect_within(180, "Tor is connected");
+    bob.expect_within(400, "Ann is online");
+    note("online again after a crash");
+    bob.say("/open 1");
+    bob.say("back");
+    ann.expect("Bob: back");
+
+    bob.say("/lock");
+    bob.expect("locked");
+    ann.say("while locked");
+    ann.expect("while locked");
+    bob.say("/unlock");
+    bob.say("passphrase");
+    bob.expect("new message in Ann");
+    note("lock and unlock");
+
+    let tor_data = ann.dir.path().join("資料 data").join("tor");
+    assert!(tor_data.join("state").exists());
+    ann.say("/wipe");
+    ann.say("WIPE");
+    assert!(ann.child.wait().unwrap().success());
+    assert!(!tor_data.exists());
+    note("wiped, including tor's data");
 }

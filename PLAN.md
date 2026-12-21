@@ -145,5 +145,6 @@ Phase 5 is large but straightforward.
 
 - **mDNS on Windows/macOS**: firewall prompts and multicast quirks. Tested early in phase 3, with manual "add address" as a fallback.
 - **New crypto design** (X3DH-lite, blinded tags): kept small and documented in PROTOCOL.md, built only from standard primitives. A review pass is recommended before release.
+- **Licence of bundled Tor**: current official builds of `tor` are covered by the GPL (version 3), unlike Ghostline. Shipping it as a separate program is common practice, but its licence texts and source offer must come with it. To settle in phase 6.
 - **Tor bundling on macOS/Linux**: Gatekeeper quarantine on bundled binaries. Fallback is a system `tor` on PATH.
 - **Linux webview differences** (if Tauri is chosen): tested in phase 6.

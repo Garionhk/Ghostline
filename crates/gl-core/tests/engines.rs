@@ -258,7 +258,7 @@ fn lost_packets_are_sent_again_but_shown_once() {
     let key = w.say(0, to_b, "hello");
     w.collect();
     w.wire.clear(); // the message is lost
-    w.wait(19);
+    w.wait(59);
     assert_eq!(w.texts(1, to_a), [""; 0]);
     w.now += 1;
     w.at(0).tick().unwrap();
@@ -266,7 +266,7 @@ fn lost_packets_are_sent_again_but_shown_once() {
     w.deliver(0);
     w.wire.clear(); // the confirmation is lost
     assert_eq!(w.status(0, key), Status::Sent);
-    w.wait(60);
+    w.wait(120);
     assert_eq!(w.status(0, key), Status::Delivered);
     assert_eq!(w.texts(1, to_a), ["hello"]);
 }
@@ -299,9 +299,9 @@ fn files_survive_interruptions() {
     let key = w.at(0).send_file(to_b, &path).unwrap();
     fs::remove_file(path).unwrap(); // the store has its own copy
     w.collect();
-    assert_eq!(w.wire.len(), 8);
+    assert_eq!(w.wire.len(), 4);
     for round in 0..5 {
-        for _ in 0..4 {
+        for _ in 0..3 {
             if !w.wire.is_empty() {
                 w.deliver(0);
             }
@@ -392,7 +392,7 @@ fn conversations_recover_when_a_session_is_lost() {
 
     let key = w.say(0, to_b, "after");
     w.settle();
-    w.wait(20);
+    w.wait(60);
     assert_eq!(w.status(0, key), Status::Delivered);
     assert_eq!(w.texts(1, to_a), ["before", "reply", "after"]);
 }
@@ -422,9 +422,66 @@ fn old_cards_and_rotated_keys_keep_working() {
     let key = w.say(2, thread, "remember me?");
     w.connect(1, 2);
     w.settle();
-    w.wait(20);
+    w.wait(60);
     assert_eq!(w.status(2, key), Status::Delivered);
     assert_eq!(prekey(&mut w, 2, 1), 11);
+}
+
+#[test]
+fn onion_addresses_are_kept_up_to_date() {
+    let mut w = World::new(2);
+    let known = |w: &mut World| {
+        let id = w.id(0, 1);
+        w.at(0).contact(id).unwrap().info.onion
+    };
+    let address = known(&mut w).unwrap();
+    let _ = w.at(0).take_network_change();
+    w.connect(0, 1);
+    w.at(1).set_tor(false, vec![]).unwrap();
+    w.settle();
+    assert_eq!(known(&mut w), None);
+    let network = w.at(0).take_network_change().unwrap().unwrap();
+    assert_eq!(network.contacts[0].onion, None);
+    let network = w.at(1).take_network_change().unwrap().unwrap();
+    assert!(network.tor.is_none());
+    let bridge = "Bridge obfs4 1.2.3.4:5 AB cert=x";
+    w.at(1).set_tor(true, vec![bridge.into()]).unwrap();
+    w.settle();
+    assert_eq!(known(&mut w), Some(address));
+    let network = w.at(1).take_network_change().unwrap().unwrap();
+    assert_eq!(network.tor.unwrap().bridges, ["obfs4 1.2.3.4:5 AB cert=x"]);
+    assert!(w.at(1).set_tor(true, vec!["a\nb".into()]).is_err());
+}
+
+#[test]
+fn a_newer_card_updates_the_address_but_not_the_name() {
+    let mut w = World::new(2);
+    let id = w.id(0, 1);
+    w.at(0).rename_contact(id, "Buddy").unwrap();
+    let with = w.at(1).my_card().unwrap();
+    w.connect(0, 1);
+    w.at(1).set_tor(false, vec![]).unwrap();
+    let without = w.at(1).my_card().unwrap();
+    w.settle();
+    assert_eq!(w.at(0).contact(id).unwrap().info.onion, None);
+    assert!(w.at(0).add_contact(&without).is_err());
+    assert_eq!(w.at(0).add_contact(&with).unwrap(), id);
+    let info = w.at(0).contact(id).unwrap().info;
+    assert!(info.onion.is_some() && info.verified);
+    assert_eq!(info.name, "Buddy");
+}
+
+#[test]
+fn writing_to_someone_offline_calls_them() {
+    let mut w = World::new(2);
+    w.at(0).take_calls();
+    let to_b = w.chat(0, 1);
+    w.say(0, to_b, "hello?");
+    let peer = w.nodes[1].fp;
+    assert!(w.at(0).take_calls().contains(&peer));
+    w.connect(0, 1);
+    w.say(0, to_b, "ah, there you are");
+    assert!(w.at(0).take_calls().is_empty());
 }
 
 #[test]

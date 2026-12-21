@@ -1,3 +1,4 @@
+use gl_net::TorStatus;
 use gl_store::{ContactId, GroupKey, MessageKey, Thread};
 
 /// Something a UI may want to show.
@@ -16,6 +17,8 @@ pub enum Event {
     ContactChanged(ContactId),
     /// A group was added, changed or removed.
     GroupChanged(GroupKey),
+    /// Tor's state changed.
+    Tor(TorStatus),
     /// Content can be read now.
     Unlocked,
     /// Keys were forgotten.

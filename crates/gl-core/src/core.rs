@@ -140,10 +140,16 @@ impl Runner {
             if let Some(identity) = self.engine.take_network_change() {
                 self.network.set_identity(identity);
             }
+            for contact in self.engine.take_calls() {
+                self.network.call_now(contact);
+            }
             for (to, packet) in self.engine.take_outgoing() {
                 self.network.send(to, packet);
             }
             for event in self.engine.take_events() {
+                if event == Event::Wiped {
+                    self.network.erase_tor().await;
+                }
                 let _ = self.events.send(event);
             }
         }

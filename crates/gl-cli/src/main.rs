@@ -5,7 +5,7 @@ mod terminal;
 
 use std::{path::PathBuf, process::ExitCode};
 
-use gl_core::{Core, NetConfig, paths};
+use gl_core::{Core, NetConfig, TorProgram, paths};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "\
@@ -15,6 +15,8 @@ usage: ghostline-cli [options]
 options:
   --data-dir <folder>  keep data here instead of the usual place
   --port <number>      listen on this TCP port (default: any free one)
+  --tor <program>      use this tor program (default: look for one)
+  --no-tor             run without Tor
   --no-discovery       do not look for contacts on the local network
   --loopback           accept connections from this computer only (for tests)
   -V, --version        show the version
@@ -39,7 +41,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         port: 0,
         loopback: false,
         discovery: true,
+        tor: None,
     };
+    let (mut tor, mut use_tor) = (None, true);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -50,6 +54,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
             }
             "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--port" => net.port = value()?.parse().map_err(|_| "invalid port")?,
+            "--tor" => tor = Some(PathBuf::from(value()?)),
+            "--no-tor" => use_tor = false,
             "--no-discovery" => net.discovery = false,
             "--loopback" => net.loopback = true,
             _ => return Err(format!("unknown option: {arg}\n\n{USAGE}")),
@@ -59,6 +65,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
         Some(dir) => dir,
         None => paths::resolve_data_dir().map_err(|err| err.to_string())?,
     };
+    if use_tor {
+        let tor_dir = data_dir.join("tor");
+        net.tor = match tor {
+            Some(tor) if tor.is_file() => Some(TorProgram::at(tor, tor_dir)),
+            Some(tor) => return Err(format!("there is no program at {}", tor.display())),
+            None => TorProgram::find(tor_dir),
+        };
+    }
     Ok(Action::Run(Options { data_dir, net }))
 }
 
@@ -126,11 +140,14 @@ mod tests {
 
     #[test]
     fn options() {
-        let Ok(Action::Run(options)) = args("--data-dir x --port 5000 --no-discovery") else {
+        let Ok(Action::Run(options)) = args("--data-dir x --port 5000 --no-discovery --no-tor")
+        else {
             panic!("not understood");
         };
         assert_eq!(options.data_dir, PathBuf::from("x"));
         assert_eq!((options.net.port, options.net.discovery), (5000, false));
+        assert!(options.net.tor.is_none());
+        assert!(args("--tor no/such/file").is_err());
         assert!(args("--port").is_err());
         assert!(args("--port 99999").is_err());
         assert!(args("--nonsense").is_err());

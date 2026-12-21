@@ -29,6 +29,7 @@ gl-core = { path = "crates/gl-core" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+data-encoding = "2"
 directories = "6"
 ed25519-dalek = "3"
 getrandom = "0.4"
@@ -45,12 +46,14 @@ serde = { version = "1", features = ["derive"] }
 serde-big-array = "0.5"
 serde_bytes = "0.11"
 serde_json = "1"
+sha3 = "0.12"
 sha2 = { version = "0.11", features = ["zeroize"] }
 snow = "0.10"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-socks = "0.5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri = { version = "2", features = [] }

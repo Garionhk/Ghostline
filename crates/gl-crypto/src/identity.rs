@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{AtRestKeys, CryptoError, label, primitives::Secret32};
+use crate::{
+    AtRestKeys, CryptoError, label,
+    primitives::{Secret32, random},
+};
 
 const BUNDLE_LABEL: &str = "sign/bundle";
 
@@ -40,6 +43,7 @@ struct IdentitySecrets {
     prekeys: Vec<Prekey>,
     /// Random key everything stored on disk is derived from.
     data: Secret32,
+    /// 32 bytes; absent in identities made before phase 4.
     onion: Option<Vec<u8>>,
     name: String,
 }
@@ -67,7 +71,7 @@ impl Identity {
                     secret: Secret32::random(),
                 }],
                 data: Secret32::random(),
-                onion: None,
+                onion: Some(random::<32>().to_vec()),
                 name: name.to_owned(),
             },
         }
@@ -83,15 +87,19 @@ impl Identity {
         self.secrets.name = name.to_owned();
     }
 
-    /// Tor onion-service private key, if one was created.
-    pub fn onion_key(&self) -> Option<&[u8]> {
-        self.secrets.onion.as_deref()
+    /// Give an identity made before phase 4 an onion address. Returns whether
+    /// that was needed; the identity must then be saved.
+    pub fn ensure_onion(&mut self) -> bool {
+        let missing = self.onion_seed().is_none();
+        if missing {
+            self.secrets.onion = Some(random::<32>().to_vec());
+        }
+        missing
     }
 
-    /// Remember the onion-service key so the address stays the same.
-    pub fn set_onion_key(&mut self, key: Vec<u8>) {
-        self.secrets.onion.zeroize();
-        self.secrets.onion = Some(key);
+    pub(crate) fn onion_seed(&self) -> Option<Secret32> {
+        let seed = self.secrets.onion.as_deref()?;
+        Some(Secret32(seed.try_into().ok()?))
     }
 
     /// Our own public keys.

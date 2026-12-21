@@ -1,7 +1,6 @@
 # Ghostline protocol, version 1
 
-Status: implemented in `gl-proto`, `gl-crypto`, `gl-net` and `gl-core`, except the
-Tor parts marked *planned*, which arrive in phase 4.
+Status: implemented in `gl-proto`, `gl-crypto`, `gl-net` and `gl-core`.
 **This design has not been independently reviewed.** It combines standard
 constructions, but it should get an expert review before anyone relies on it.
 
@@ -23,6 +22,7 @@ constructions, but it should get an expert review before anyone relies on it.
 | `verify_key` (VK) | Ed25519 | Signs documents. Identifies the user. |
 | `dh_key` (IK) | X25519 | Authenticates session handshakes. |
 | `prekey` (PK) with `prekey_id` | X25519 | Starts sessions. Can be rotated. |
+| onion key | Ed25519 | Tor onion service (version 3). Its address never changes. |
 
 - **Signed documents** are `{payload, sig}`, where `sig` signs
   `label(kind) ‖ 0x00 ‖ payload`. Kinds: `sign/bundle`, `sign/card`, `sign/roster`.
@@ -121,11 +121,11 @@ rejected.
 ### Delivery
 
 Everything except a receipt is confirmed with a `Receipt` for its id and sent again
-until then, first after 20 seconds, then at doubling intervals up to 5 minutes, and
+until then, first after 60 seconds, then at doubling intervals up to 5 minutes, and
 at once when the peer reconnects. Repeated messages are recognised by their id.
 
 - An attachment is confirmed when it is complete; each chunk is confirmed as well.
-- At most 8 envelopes may be unconfirmed per peer. Receipts are exempt and sent
+- At most 4 envelopes may be unconfirmed per peer. Receipts are exempt and sent
   first. Otherwise two peers with full windows would wait for each other forever.
 - A message the recipient cannot decrypt is not confirmed. The recipient sends a
   `KeyUpdate`, which establishes a working session, and the sender tries again.
@@ -173,8 +173,9 @@ be followed by its IP address and, while the app runs, its port.
 
 ## 8. Connections
 
-Connections are TCP, directly on the LAN or, *planned*, through a Tor onion service
-on virtual port 8420.
+Connections are TCP, directly on the LAN or through a Tor onion service on virtual
+port 8420. The LAN is tried first, and a connection through Tor is replaced when the
+contact shows up on the LAN.
 
 **Handshake:** [Noise](https://noiseprotocol.org/noise.html)
 `Noise_XK_25519_ChaChaPoly_SHA256` with prologue `label("channel")` and the IK keys
@@ -189,20 +190,37 @@ its keys with different, labelled functions, but a reviewer should confirm this.
 stream consists of packets preceded by their length (4 bytes). An empty packet is
 sent after 30 seconds of silence; 90 seconds without one end the connection.
 
-**Packets:** `0x00 ‖ frame` or `0x01 ‖ signed key bundle`. Both sides send their
-current bundle whenever they connect and when their prekey changes. Otherwise two
-people who had not met for long could each hold only prekeys the other had deleted.
+**Packets:** `0x00 ‖ frame` or `0x02 ‖ signed contact card`. Both sides send their
+current card whenever they connect and when it changes. Otherwise two people who had
+not met for long could each hold only prekeys the other had deleted. The receiver
+updates the keys and the onion address, never the name.
 
 **While locked**, no new connections are made or accepted, because the identity key
 is not in memory. Existing ones stay open. What arrives is stored, still encrypted,
 up to 64 MiB, and processed after unlocking.
+
+### Tor
+
+Ghostline starts its own `tor` process and publishes the onion service through its
+control connection. The process ends with Ghostline, even after a crash. Its settings
+are passed through standard input, so bridges are not written to the disk or visible
+in the process list. Contacts are called with separate SOCKS credentials, so Tor uses
+separate circuits and relays cannot tell that they belong to one user.
+
+Bridges with a disguise (obfs4 and others) need `lyrebird`. If it is missing, Tor
+stays off; Ghostline never falls back to an undisguised connection.
+
+While locked, the onion service is withdrawn. Tor itself keeps running so that open
+connections survive.
 
 ## 9. What this does and does not protect
 
 | Situation | Result |
 |---|---|
 | Network observer | Cannot read or alter messages, or see who is talking. Sees IP addresses, timing and padded sizes. |
-| Someone who has your contact card | Can recognise your device on a LAN they share with it. Cannot connect unless you added them. |
+| Your internet provider | Sees that you use Tor (unless you use bridges), not with whom or for what. |
+| A contact you reach over Tor | Does not learn your IP address. On the LAN they do. |
+| Someone who has your contact card | Can check over Tor whether your Ghostline is running and unlocked. Can recognise your device on a LAN they share with it. Cannot connect unless you added them. |
 | Device stolen while locked or off | Contents are as safe as the passphrase is strong. |
 | Keys stolen while unlocked | Earlier messages whose text was deleted stay unreadable, **except opening messages** (next row). A passive thief is locked out after a full round trip. |
 | **Opening messages** (sent before the first reply) | Safe if only the *sender's* keys leak. If the *recipient's* keys leak, they are readable until the recipient has deleted the prekey they used. |
