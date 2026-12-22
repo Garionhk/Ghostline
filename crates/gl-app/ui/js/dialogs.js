@@ -38,9 +38,23 @@ export function closeAll() {
 
 export const confirm = (title, text, action, danger = true) =>
   open(title, (close) => [
-    h("p", {}, text),
+    ...[text].flat().map((part) => h("p", {}, part)),
     h("footer", {}, button(t("cancel"), () => close(false)), button(action, () => close(true), danger ? "danger" : "accent")),
   ]).then(Boolean);
+
+const warnAbout = (files) => t("reveal.text", { files: files.join(", ") });
+
+/**
+ * Send the files that were chosen or dropped. `ask` is a question to answer
+ * first; files with details we cannot remove always need a confirmation.
+ */
+export async function sendFiles(thread, ask) {
+  const { count, telling } = await api("check_files");
+  if (!count) return;
+  const questions = [ask, telling.length && warnAbout(telling)].filter(Boolean);
+  if (questions.length && !(await confirm(t("chat.attach"), questions, t("chat.send"), telling.length > 0))) return;
+  await api("send_files", { thread });
+}
 
 const field = (label, input, hint) =>
   h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", {}, hint) : null);
@@ -306,6 +320,10 @@ export async function settings(app) {
       h("h3", {}, t("settings.network")),
       lanRow,
       torRow,
+      button(t("settings.renew"), async () => {
+        if (!(await confirm(t("settings.renew"), t("settings.renew_text"), t("settings.renew"), false))) return;
+        await attempt(async () => (await api("renew_onion"), toast(t("settings.renewed"))));
+      }),
       h("details", { open: now.bridges.length > 0 }, h("summary", {}, t("settings.bridges")), field(t("settings.bridges_hint"), bridges), apply),
       h("hr"),
       button(t("settings.passphrase"), () => changePassphrase(app.info.minPassphrase)),

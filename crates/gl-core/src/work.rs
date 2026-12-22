@@ -2,15 +2,15 @@
 //! processing received ones.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io::Read,
 };
 
-use gl_crypto::{Card, CryptoError, Identity, PeerKeys, random};
-use gl_proto::{CardBody, Content, Envelope, Frame, KeyBundle, MsgId, Packet, Signed};
+use gl_crypto::{Card, CryptoError, Fingerprint, Identity, PeerKeys, random};
+use gl_proto::{CardBody, Content, Envelope, Frame, KeyBundle, MediaInfo, MsgId, Packet, Signed};
 use gl_store::{
-    Body, ChunkOutcome, ContactId, Known, MessageKey, NewMessage, NewOutboxEntry, OutboxItem,
-    PendingFrame, Status, Store, StoreError, Thread,
+    Body, ChunkOutcome, ContactId, Hold, Known, Message, MessageKey, NewMessage, NewOutboxEntry,
+    OutboxItem, PendingFrame, Status, Store, StoreError, Thread,
 };
 use tracing::debug;
 
@@ -23,6 +23,12 @@ const ANNOUNCE_EVERY_SECS: u64 = 60;
 const RELAYED_RETRY_SECS: u64 = 6 * 3600;
 /// Most bytes an admin holds for a member who is away.
 const MAX_FORWARD_BYTES: u64 = 256 * 1024 * 1024;
+/// Larger attachments are received only once the user agrees.
+const ASK_ABOVE: u64 = 10 * 1024 * 1024;
+/// So are all others once a contact's attachments take up this much.
+pub(crate) const ASK_BEYOND: u64 = 500 * 1024 * 1024;
+/// An attachment on hold is offered again after this long.
+const HOLD_SECS: u64 = 7 * 24 * 3600;
 
 pub(crate) struct Work<'a> {
     pub(crate) store: &'a mut Store,
@@ -33,6 +39,10 @@ pub(crate) struct Work<'a> {
     /// Contacts something was queued for.
     pub(crate) wanted: &'a mut BTreeSet<ContactId>,
     pub(crate) network_changed: &'a mut bool,
+    /// Contacts whose Ghostline can wait with an attachment.
+    pub(crate) patient: &'a HashSet<Fingerprint>,
+    /// Normally [`ASK_BEYOND`].
+    pub(crate) ask_beyond: u64,
 }
 
 impl Work<'_> {
@@ -58,7 +68,13 @@ impl Work<'_> {
     ) -> Result<(), CoreError> {
         let item = OutboxItem::Envelope(envelope.encode()?);
         let contact = self.next_hop(to, room)?;
-        let ack = if contact == to { envelope.id } else { random() };
+        // The admin's own confirmation must not look like the recipient's.
+        let shown = matches!(envelope.content, Content::Text(_) | Content::Media(_));
+        let ack = if contact == to || !shown {
+            envelope.id
+        } else {
+            random()
+        };
         self.queue(contact, to, message, ack, item)
     }
 
@@ -190,6 +206,7 @@ impl Work<'_> {
         match Packet::decode(packet) {
             Ok(Packet::Frame(frame)) => self.open(from, &frame, None),
             Ok(Packet::Card(card)) => self.card_update(from, &card),
+            Ok(Packet::Features(_)) => Ok(()), // the engine keeps them
             Err(err) => {
                 debug!("ignored a packet: {err}");
                 Ok(())
@@ -206,7 +223,7 @@ impl Work<'_> {
                 Ok(card) => card.keys.bundle().verify_key,
                 Err(_) => return Ok(()),
             },
-            Err(_) => return Ok(()),
+            Ok(Packet::Features(_)) | Err(_) => return Ok(()),
         };
         let contact = self.store.contact_by_key(&author)?;
         match contact.filter(|c| is_direct(c)).map(|c| c.id) {
@@ -286,6 +303,22 @@ impl Work<'_> {
             }
             Content::Receipt(id) => return self.receipt(author, room, via.is_some(), id),
             Content::KeyUpdate(bundle) => self.key_update(author, bundle)?,
+            Content::MediaHold(id) => {
+                let until = Some(self.now + HOLD_SECS);
+                let thread = thread_of(author, room);
+                self.store.delay_attachment(thread, author, &id, until)?;
+            }
+            Content::MediaSend(id) => {
+                let thread = thread_of(author, room);
+                self.store.delay_attachment(thread, author, &id, None)?;
+            }
+            Content::MediaDecline(id) => {
+                let thread = thread_of(author, room);
+                let key = self
+                    .store
+                    .attachment_declined(thread, author, &id, self.now)?;
+                self.events.extend(key.map(Event::MessageChanged));
+            }
             // Everything else is between the admin and one member directly.
             _ if room.is_some() => return Ok(()),
             Content::GroupInvite(roster) => self.on_invite(author, roster)?,
@@ -309,7 +342,7 @@ impl Work<'_> {
         envelope: Envelope,
         room: Option<&Room>,
     ) -> Result<(), CoreError> {
-        let thread = room.map_or(Thread::Contact(author), |room| Thread::Group(room.key));
+        let thread = thread_of(author, room);
         let id = envelope.id;
         let new = |body| NewMessage {
             msg_id: id,
@@ -329,11 +362,19 @@ impl Work<'_> {
                 self.confirm(author, room, id)
             }
             Content::Media(info) => {
+                let ask = self.should_ask(author, &info)?;
                 let added = self.store.add_message(&new(Body::Media(info)))?;
                 let known = self.store.known(thread, author, &id)?;
                 // An attachment is confirmed once it is complete.
                 if known == Known::Stored(Status::Receiving) {
-                    if let Some(key) = added {
+                    if let Some(key) = added.filter(|_| ask) {
+                        self.store.set_hold(key, Hold::Waiting)?;
+                        self.events.push(Event::Message(thread, key));
+                    }
+                    let message = self.store.incoming(thread, author, &id)?;
+                    if let Some(message) = message.filter(|m| m.hold != Hold::None) {
+                        self.ask_to_wait(author, room, &message)?;
+                    } else if let Some(key) = added {
                         self.events.push(Event::Receiving(key, 0));
                     }
                     return Ok(());
@@ -377,6 +418,97 @@ impl Work<'_> {
         }
     }
 
+    /// Whether an attachment has to wait until the user agrees. Otherwise a
+    /// contact could fill our disk.
+    fn should_ask(&self, author: ContactId, info: &MediaInfo) -> Result<bool, CoreError> {
+        let used = self.store.space_used_by(author)?;
+        Ok(info.size > ASK_ABOVE && self.is_patient(author)?
+            || used.saturating_add(info.size) > self.ask_beyond)
+    }
+
+    /// Whether a contact understands [`Content::MediaHold`]. Everyone else
+    /// would keep sending, and nothing they write would get through meanwhile.
+    fn is_patient(&self, contact: ContactId) -> Result<bool, CoreError> {
+        let peer = self.store.contact(contact)?.keys.fingerprint();
+        Ok(self.patient.contains(&peer))
+    }
+
+    fn ask_to_wait(
+        &mut self,
+        author: ContactId,
+        room: Option<&Room>,
+        message: &Message,
+    ) -> Result<(), CoreError> {
+        if self.is_patient(author)? {
+            self.store.unqueue(message.key, author)?;
+            self.store.set_hold(message.key, Hold::Told)?;
+            self.media_reply(author, room, message, Content::MediaHold(message.msg_id))?;
+        }
+        Ok(())
+    }
+
+    fn media_reply(
+        &mut self,
+        author: ContactId,
+        room: Option<&Room>,
+        message: &Message,
+        content: Content,
+    ) -> Result<(), CoreError> {
+        let mut envelope = self.envelope(content);
+        envelope.group = room.map(|room| room.body.group);
+        let about = matches!(envelope.content, Content::MediaHold(_)).then_some(message.key);
+        self.post(author, room, about, &envelope)
+    }
+
+    /// The user agreed to receive an attachment.
+    pub(crate) fn accept_file(&mut self, key: MessageKey) -> Result<(), CoreError> {
+        let message = self.store.message(key)?;
+        let (Some(author), true) = (message.author, message.hold != Hold::None) else {
+            return Ok(());
+        };
+        self.store.set_hold(key, Hold::None)?;
+        // A late request to wait must not undo this.
+        self.store.unqueue(key, author)?;
+        if message.hold == Hold::Told {
+            let room = self.room_of(message.thread)?;
+            let reply = Content::MediaSend(message.msg_id);
+            self.media_reply(author, room.as_ref(), &message, reply)?;
+        }
+        self.events.push(Event::MessageChanged(key));
+        Ok(())
+    }
+
+    /// Delete messages. Senders of attachments that wait are told not to.
+    pub(crate) fn delete_messages(&mut self, keys: &[MessageKey]) -> Result<(), CoreError> {
+        for key in keys {
+            let Ok(message) = self.store.message(*key) else {
+                continue;
+            };
+            if let (Some(author), true) = (message.author, message.hold != Hold::None) {
+                // We may have left the group since.
+                let Ok(room) = self.room_of(message.thread) else {
+                    continue;
+                };
+                let id = message.msg_id;
+                let reply = match message.hold {
+                    Hold::Told => Content::MediaDecline(id),
+                    _ => Content::Receipt(id),
+                };
+                self.media_reply(author, room.as_ref(), &message, reply)?;
+            }
+        }
+        self.store.delete_messages(keys)?;
+        self.events.push(Event::MessagesDeleted);
+        Ok(())
+    }
+
+    fn room_of(&self, thread: Thread) -> Result<Option<Room>, CoreError> {
+        match thread {
+            Thread::Contact(_) => Ok(None),
+            Thread::Group(key) => Ok(Some(self.active_room(key)?)),
+        }
+    }
+
     fn receipt(
         &mut self,
         from: ContactId,
@@ -396,7 +528,7 @@ impl Work<'_> {
                 }
             }
         }
-        let thread = room.map_or(Thread::Contact(from), |room| Thread::Group(room.key));
+        let thread = thread_of(from, room);
         if let Some(key) = self.store.add_receipt(thread, from, &id, self.now)? {
             self.events.push(Event::MessageChanged(key));
         }
@@ -414,7 +546,13 @@ impl Work<'_> {
         }
         // The name stays as it is: the user may have changed it, and a contact
         // must not be able to pose as someone else later.
-        if contact.info.onion != card.onion {
+        let taken = self
+            .store
+            .contacts()?
+            .any(|c| c.id != from && c.info.onion.is_some() && c.info.onion == card.onion);
+        if taken {
+            debug!("ignored an address that belongs to another contact");
+        } else if contact.info.onion != card.onion {
             let mut info = contact.info.clone();
             info.onion = card.onion;
             self.store.update_contact(from, info)?;
@@ -506,6 +644,10 @@ impl Work<'_> {
         };
         self.open(author, &frame, Some(&room))
     }
+}
+
+fn thread_of(author: ContactId, room: Option<&Room>) -> Thread {
+    room.map_or(Thread::Contact(author), |room| Thread::Group(room.key))
 }
 
 fn is_receipt(item: &OutboxItem) -> bool {

@@ -14,7 +14,7 @@ usage: ghostline-cli [options]
 
 options:
   --data-dir <folder>  keep data here instead of next to the program
-  --port <number>      listen on this TCP port (default: any free one)
+  --port <number>      listen on this TCP port with /lan on (default: any free one)
   --tor <program>      use this tor program (default: look for one)
   --no-tor             run without Tor
   --no-discovery       do not look for contacts on the local network

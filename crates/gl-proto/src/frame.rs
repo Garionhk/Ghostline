@@ -31,11 +31,24 @@ pub enum Packet {
     Frame(Frame),
     /// The sender's current contact card, exchanged on every connection.
     Card(Signed<CardBody>),
+    /// Which additions to the protocol the sender understands: a sum of the
+    /// `FEATURE_` constants. Versions before 0.1.2 ignore it.
+    Features(u32),
 }
+
+/// The sender understands [`crate::Content::MediaHold`] and its companions.
+pub const FEATURE_HOLD: u32 = 1;
+
+/// First byte of a packet that offers an ML-KEM key. Handled by the connection
+/// itself, like [`PACKET_KEM_ANSWER`].
+pub const PACKET_KEM_OFFER: u8 = 0x10;
+/// First byte of the reply to [`PACKET_KEM_OFFER`].
+pub const PACKET_KEM_ANSWER: u8 = 0x11;
 
 const PACKET_FRAME: u8 = 0;
 // 1 was a bare key bundle during development.
 const PACKET_CARD: u8 = 2;
+const PACKET_FEATURES: u8 = 3;
 
 impl Packet {
     /// Kind byte followed by the content.
@@ -43,6 +56,7 @@ impl Packet {
         let (kind, body) = match self {
             Self::Frame(frame) => (PACKET_FRAME, frame.encode()?),
             Self::Card(card) => (PACKET_CARD, to_bytes(card)?),
+            Self::Features(features) => (PACKET_FEATURES, to_bytes(features)?),
         };
         let mut out = vec![kind];
         out.extend(body);
@@ -54,6 +68,7 @@ impl Packet {
         match bytes.split_first() {
             Some((&PACKET_FRAME, body)) => Ok(Self::Frame(Frame::decode(body)?)),
             Some((&PACKET_CARD, body)) => Ok(Self::Card(from_bytes(body)?)),
+            Some((&PACKET_FEATURES, body)) => Ok(Self::Features(from_bytes(body)?)),
             _ => Err(CodecError::Malformed),
         }
     }

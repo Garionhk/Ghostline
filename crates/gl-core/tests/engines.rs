@@ -4,7 +4,9 @@
 
 use std::{collections::BTreeSet, fs};
 
+use ed25519_dalek::{Signer, SigningKey};
 use gl_core::*;
+use gl_proto::{CardBody, KeyBundle, Signed};
 use proptest::{prelude::*, sample::Index};
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -569,6 +571,168 @@ fn input_is_checked() {
     assert_eq!(w.at(0).contact(id).unwrap().info.name, "小明");
     let stranger = NetEvent::Packet(gl_crypto::Fingerprint([1; 32]), vec![1, 2, 3]);
     w.at(0).on_net(stranger).unwrap();
+}
+
+/// 12 MB, more than what is received without asking.
+const LARGE: usize = 12 * 1024 * 1024 + 7;
+
+#[test]
+fn large_files_wait_until_accepted() {
+    let mut w = World::new(2);
+    let (to_b, to_a) = (w.chat(0, 1), w.chat(1, 0));
+    w.connect(0, 1);
+    w.settle();
+    let (path, data) = w.file(0, "film.bin", LARGE);
+    let sent = w.at(0).send_file(to_b, &path).unwrap();
+    w.settle();
+    // Nothing is stored, and other messages get through.
+    w.say(0, to_b, "did you get it?");
+    w.settle();
+    w.wait(3600);
+    assert_eq!(
+        w.texts(1, to_a),
+        ["[film.bin Receiving]", "did you get it?"]
+    );
+    let waiting = w.at(1).messages(to_a, None, 9).unwrap().remove(0);
+    assert_eq!((waiting.hold, waiting.received), (Hold::Told, Some(0)));
+    assert_eq!(w.at(1).unread(to_a).unwrap(), 2);
+    assert_eq!(w.status(0, sent), Status::Sent);
+    // The answer reaches a sender who is away later.
+    w.disconnect(0, 1);
+    w.at(1).accept_file(waiting.key).unwrap();
+    w.connect(0, 1);
+    w.settle();
+    assert_eq!(w.received(1, to_a).unwrap(), data);
+    assert_eq!(w.status(0, sent), Status::Delivered);
+
+    let refused = w.at(0).send_file(to_b, &path).unwrap();
+    w.settle();
+    let waiting = w.at(1).messages(to_a, None, 1).unwrap().remove(0);
+    assert_eq!(waiting.hold, Hold::Told);
+    w.at(1).delete_messages(&[waiting.key]).unwrap();
+    w.settle();
+    assert_eq!(w.status(0, refused), Status::Failed);
+    w.wait(8 * DAY);
+    assert_eq!(w.texts(1, to_a).len(), 2);
+}
+
+#[test]
+fn a_contact_cannot_fill_the_disk() {
+    let mut w = World::new(2);
+    let (to_b, to_a) = (w.chat(0, 1), w.chat(1, 0));
+    w.at(1).limit_space_for_tests(5_500_000);
+    for i in 0..10 {
+        let (path, _) = w.file(0, &format!("{i}.bin"), 900_000);
+        w.at(0).send_file(to_b, &path).unwrap();
+    }
+    w.connect(0, 1);
+    w.settle();
+    let messages = w.at(1).messages(to_a, None, 100).unwrap();
+    let held = messages.iter().filter(|m| m.hold != Hold::None).count();
+    assert_eq!((messages.len(), held), (10, 5));
+}
+
+#[test]
+fn large_files_in_groups_wait_too() {
+    let mut w = World::new(3);
+    let keys = w.group();
+    let (path, data) = w.file(1, "film.bin", LARGE);
+    let sent = w.at(1).send_file(Thread::Group(keys[1]), &path).unwrap();
+    w.settle();
+    for i in [0, 2] {
+        let thread = Thread::Group(keys[i]);
+        let waiting = w.at(i).messages(thread, None, 1).unwrap().remove(0);
+        assert_eq!(waiting.hold, Hold::Told, "{i}");
+        w.at(i).accept_file(waiting.key).unwrap();
+        w.settle();
+        assert_eq!(w.received(i, thread).unwrap(), data, "{i}");
+    }
+    assert_eq!(w.at(1).message(sent).unwrap().delivered_to, 2);
+}
+
+#[test]
+fn photos_are_sent_without_their_details() {
+    let mut w = World::new(2);
+    let (to_b, to_a) = (w.chat(0, 1), w.chat(1, 0));
+    let path = w.nodes[0].dir.path().join("a\u{202E}gnp.jpg");
+    let photo = b"\xFF\xD8\xFF\xFE\0\x08SECRET\xFF\xD9";
+    let named = path.is_file() || fs::write(&path, photo).is_ok();
+    assert!(named);
+    assert!(!Engine::may_reveal(&path).unwrap());
+    w.connect(0, 1);
+    w.at(0).send_file(to_b, &path).unwrap();
+    w.settle();
+    assert_eq!(w.received(1, to_a).unwrap(), b"\xFF\xD8\xFF\xD9");
+    assert_eq!(w.texts(1, to_a), ["[agnp.jpg Received]"]);
+}
+
+/// A correctly signed card with any keys in it.
+fn forge(signer: &SigningKey, dh_key: [u8; 32], onion: Option<String>) -> String {
+    fn sign<T: serde::Serialize + serde::de::DeserializeOwned>(
+        signer: &SigningKey,
+        label: &str,
+        body: &T,
+    ) -> Signed<T> {
+        let payload = gl_proto::to_bytes(body).unwrap();
+        let label = gl_crypto::label(label);
+        let message = [label.as_bytes(), &[0], &payload].concat();
+        let sig = signer.sign(&message).to_bytes();
+        Signed::from_parts(payload, sig)
+    }
+    let bundle = KeyBundle {
+        verify_key: signer.verifying_key().to_bytes(),
+        dh_key,
+        prekey_id: 1,
+        prekey: [9; 32],
+    };
+    let card = CardBody {
+        name: "Eve".into(),
+        bundle: sign(signer, "sign/bundle", &bundle),
+        onion,
+    };
+    let card = gl_proto::to_bytes(&sign(signer, "sign/card", &card)).unwrap();
+    format!("GL1:{}", data_encoding::BASE64URL_NOPAD.encode(&card))
+}
+
+/// Someone who has Bob's card builds one of their own with Bob's key in it.
+#[test]
+fn cards_with_the_keys_of_others_are_refused() {
+    let mut w = World::new(2);
+    let bob = gl_crypto::Card::import(&w.at(1).my_card().unwrap()).unwrap();
+    let eve = SigningKey::from_bytes(&[7; 32]);
+    let forged = |dh_key, onion| forge(&eve, dh_key, onion);
+    let own_dh = [5; 32];
+    let mine = gl_crypto::Card::import(&w.at(0).my_card().unwrap()).unwrap();
+    for card in [
+        forged(bob.keys.bundle().dh_key, None),
+        forged(mine.keys.bundle().dh_key, None),
+        forged(own_dh, bob.onion.clone()),
+    ] {
+        let result = w.at(0).add_contact(&card);
+        assert!(
+            matches!(result, Err(CoreError::Store(StoreError::KeyInUse))),
+            "{result:?}"
+        );
+    }
+    w.at(0).add_contact(&forged(own_dh, None)).unwrap();
+}
+
+#[test]
+fn a_new_address_reaches_the_contacts() {
+    let mut w = World::new(2);
+    let old = w.at(0).my_onion().unwrap().unwrap();
+    w.connect(0, 1);
+    w.settle();
+    w.at(0).renew_onion().unwrap();
+    w.settle();
+    let new = w.at(0).my_onion().unwrap().unwrap();
+    assert_ne!(old, new);
+    let id = w.id(1, 0);
+    assert_eq!(w.at(1).contact(id).unwrap().info.onion, Some(new.clone()));
+    // It survives locking.
+    w.at(0).lock();
+    w.at(0).unlock("pass").unwrap();
+    assert_eq!(w.at(0).my_onion().unwrap().unwrap(), new);
 }
 
 // ---- groups ----

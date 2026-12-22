@@ -16,6 +16,9 @@ pub enum StoreError {
     /// A contact with this identity already exists.
     #[error("contact already exists")]
     DuplicateContact,
+    /// Another contact already uses this encryption key or address.
+    #[error("the keys or the address belong to another contact")]
+    KeyInUse,
     /// New keys belong to someone else than the stored contact.
     #[error("the keys belong to a different identity")]
     IdentityMismatch,

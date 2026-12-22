@@ -825,6 +825,7 @@ fn data_from_version_0_1_0_is_upgraded() {
     let conn = Connection::open(setup.dir.path().join(DB_FILE_NAME)).unwrap();
     conn.execute_batch(
         "ALTER TABLE messages DROP COLUMN ttl;
+         ALTER TABLE messages DROP COLUMN held;
          UPDATE messages SET expires_at = stored_at + 30;
          PRAGMA user_version = 1;",
     )

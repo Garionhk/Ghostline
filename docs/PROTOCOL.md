@@ -22,7 +22,7 @@ constructions, but it should get an expert review before anyone relies on it.
 | `verify_key` (VK) | Ed25519 | Signs documents. Identifies the user. |
 | `dh_key` (IK) | X25519 | Authenticates session handshakes. |
 | `prekey` (PK) with `prekey_id` | X25519 | Starts sessions. Can be rotated. |
-| onion key | Ed25519 | Tor onion service (version 3). Its address never changes. |
+| onion key | Ed25519 | Tor onion service (version 3). The user can replace it. |
 
 - **Signed documents** are `{payload, sig}`, where `sig` signs
   `label(kind) ‖ 0x00 ‖ payload`. Kinds: `sign/bundle`, `sign/card`, `sign/roster`.
@@ -37,6 +37,13 @@ constructions, but it should get an expert review before anyone relies on it.
 A valid card proves its contents were not altered. It does **not** prove who made
 it: someone who controls the channel can substitute a complete card of their own.
 Only comparing safety numbers rules that out.
+
+A card does not prove either that its maker owns the IK in it. Callers are recognised
+by their IK, so a card whose IK or onion address belongs to another contact is refused.
+A roster member with such an IK is ignored.
+
+Names, and file names in §4, may not contain control characters or characters that
+change the direction of text. File names are cleaned instead of refused.
 
 ## 3. Sessions
 
@@ -114,9 +121,23 @@ lost. We answer by starting a new session; unacknowledged messages are sent agai
 | `GroupAccept`, `GroupDecline`, `GroupLeave` | Membership replies to the admin. |
 | `GroupRelay` | Asks the admin to forward an encoded frame to another member. |
 | `GroupForward` | The admin passes on such a frame. |
+| `MediaHold` | The recipient has not agreed to an attachment yet. The sender stops sending its chunks and offers it again after 7 days. |
+| `MediaSend` | The recipient agreed to an attachment on hold. |
+| `MediaDecline` | The recipient does not want an attachment. The sender drops it. |
+
+The last three are sent only to peers that announced the feature (§8).
 
 Attachments are limited to 50 MiB. File names containing path separators are
 rejected.
+
+An attachment waits for the user's consent if it is larger than 10 MiB, or if the
+attachments kept from this contact would exceed 500 MiB; those accepted but not
+complete count in full. Peers that do not know `MediaHold` are asked only beyond the
+500 MiB. Nothing is stored of an attachment on hold.
+
+Before sending, details about place, time, device and author are removed from JPEG,
+PNG, WebP, GIF, HEIC, AVIF, MP4 and QuickTime files, without changing the picture. For
+other formats known to carry such details the user is asked first.
 
 ### Delivery
 
@@ -161,6 +182,10 @@ copy of the key store *and* the old passphrase therefore still has the data key.
 
 ## 7. LAN discovery
 
+Only while unlocked with the local network turned on, which it is not by default. At
+other times Ghostline neither searches nor advertises, and its only open port accepts
+connections from the same computer alone (Tor needs it).
+
 Devices advertise `_ghostline._tcp.local.` with a tag instead of an identity:
 
 ```
@@ -188,11 +213,30 @@ the user added, and otherwise sends an empty packet as a greeting.
 Using IK in both Noise and the session handshake is acceptable because each derives
 its keys with different, labelled functions, but a reviewer should confirm this.
 
+**Post-quantum layer:** Noise alone could be broken later by a quantum computer if
+someone recorded the traffic. After the handshake the caller sends
+`0x10 ‖ ML-KEM-768 encapsulation key`, the other side answers with
+`0x11 ‖ ciphertext`, both inside the Noise channel. From then on every record is
+encrypted with XChaCha20-Poly1305, and then by Noise. Its key, one per direction, is
+`HKDF(SHA-256(encapsulation key ‖ ciphertext), KEM secret, "channel/kem/caller" or
+"channel/kem/answerer")` and its nonce is the number of the record. An attacker has to break both. This protects what is
+recorded; it does not authenticate anybody against a quantum computer. With a
+version 0.1.1 peer there is no such layer. An active attacker cannot remove it, because
+both messages travel inside Noise. Message sessions (§3) are not post-quantum
+themselves, so data an attacker obtains *beyond* a recorded connection, such as what a
+group admin relays, has no such protection.
+
+**Slots:** at most 32 callers may be in the handshake on the LAN, 4 per address, and 32
+on Tor. When all are taken, a random one is dropped, so silent callers cannot keep
+contacts out for long.
+
 **Framing:** each Noise message is preceded by its length (2 bytes). The decrypted
 stream consists of packets preceded by their length (4 bytes). An empty packet is
 sent after 30 seconds of silence; 90 seconds without one end the connection.
 
-**Packets:** `0x00 ‖ frame` or `0x02 ‖ signed contact card`. Both sides send their
+**Packets:** `0x00 ‖ frame`, `0x02 ‖ signed contact card` or
+`0x03 ‖ features`, a bit set (1: understands `MediaHold`). Unknown ones are ignored.
+Both sides send their
 current card whenever they connect and when it changes. Otherwise two people who had
 not met for long could each hold only prekeys the other had deleted. The receiver
 updates the keys and the onion address, never the name.
@@ -212,6 +256,17 @@ separate circuits and relays cannot tell that they belong to one user.
 Bridges with a disguise (obfs4 and others) need `lyrebird`. If it is missing, Tor
 stays off; Ghostline never falls back to an undisguised connection.
 
+The onion service admits only contacts (Tor's *client authorization*). The key pair for
+each is derived from the static DH of both IKs, so nothing has to be exchanged. Anyone
+else cannot even decrypt the service's descriptor, and so cannot tell whether it is
+online. A removed contact's authorization ends at once, but a descriptor they already
+hold stays usable until Tor replaces it; a new onion address ends that too. At most 300
+contacts can be authorized. Version 0.1.1 does not present such a key and cannot call
+newer versions over Tor; newer versions can call it.
+
+Contacts learn a new onion address on the next connection. Two who change theirs while
+apart have to exchange cards again.
+
 While locked, the onion service is withdrawn. Tor itself keeps running so that open
 connections survive.
 
@@ -222,7 +277,7 @@ connections survive.
 | Network observer | Cannot read or alter messages, or see who is talking. Sees IP addresses, timing and padded sizes. |
 | Your internet provider | Sees that you use Tor (unless you use bridges), not with whom or for what. |
 | A contact you reach over Tor | Does not learn your IP address. On the LAN they do. |
-| Someone who has your contact card | Can check over Tor whether your Ghostline is running and unlocked. Can recognise your device on a LAN they share with it. Cannot connect unless you added them. |
+| Someone who has your contact card | Learns nothing over Tor unless you added them. Can recognise your device on a LAN they share with it, if you turned the local network on. Cannot connect unless you added them. |
 | Device stolen while locked or off | Contents are as safe as the passphrase is strong. |
 | Keys stolen while unlocked | Earlier messages whose text was deleted stay unreadable, **except opening messages** (next row). A passive thief is locked out after a full round trip. |
 | **Opening messages** (sent before the first reply) | Safe if only the *sender's* keys leak. If the *recipient's* keys leak, they are readable until the recipient has deleted the prekey they used. |

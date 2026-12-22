@@ -21,7 +21,9 @@ pub use contacts::{Contact, ContactId, ContactSource, NewContact};
 pub use error::StoreError;
 pub use files::FileId;
 pub use groups::{Group, GroupKey, GroupStatus};
-pub use messages::{Body, ChunkOutcome, Known, Message, MessageKey, NewMessage, Status, Thread};
+pub use messages::{
+    Body, ChunkOutcome, Hold, Known, Message, MessageKey, NewMessage, Status, Thread,
+};
 pub use outbox::{NewOutboxEntry, OutboxEntry, OutboxId, OutboxItem};
 pub use settings::Settings;
 pub use store::{PendingFrame, Store};

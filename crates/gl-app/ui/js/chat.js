@@ -123,7 +123,12 @@ export class ChatView {
       this.input.placeholder = label;
       this.input.setAttribute("aria-label", label);
       const send = h("button", { class: "btn accent send", type: "button", on: { click: () => this.send() } }, t("chat.send"), icon("send"));
-      const attach = () => attempt(() => api("attach", { thread: this.chat.thread }));
+      const attach = () =>
+        attempt(async () => {
+          const { thread } = this.chat;
+          await api("choose_files");
+          await dialogs.sendFiles(thread);
+        });
       this.footer.replaceChildren(iconButton("clip", t("chat.attach"), attach, "icon-btn large"), this.input, send);
       this.input.focus();
     } else if (kind === "invited") {
@@ -236,7 +241,7 @@ export class ChatView {
     if (mine) {
       status = t(`status.${m.status}`);
       if (this.chat.group && m.delivered_to) status = t("status.read_by", { n: m.delivered_to, all: Math.max(all, m.delivered_to) });
-    } else if (receiving) {
+    } else if (receiving && !m.held) {
       status = this.progressText(m);
     }
     const meta = h(
@@ -278,6 +283,13 @@ export class ChatView {
       h("div", { class: "file-head" }, icon(m.kind), h("span", { class: "name" }, m.text), h("small", {}, bytes(m.size))),
       actions,
     );
+    if (m.held) {
+      const accept = () => attempt(() => api("accept_file", { key: m.key }));
+      const decline = () => attempt(() => api("delete_message", { key: m.key }));
+      el.insertBefore(h("p", { class: "held" }, t("file.held")), actions);
+      actions.append(button(t("file.accept"), accept, "small accent"), button(t("file.decline"), decline, "small"));
+      return el;
+    }
     if (!ready) {
       el.append(h("progress", { max: m.size, value: m.received ?? 0, "aria-label": t("file.progress") }));
       return el;
@@ -309,7 +321,7 @@ export class ChatView {
   progress(key, received) {
     const m = this.messages.find((message) => message.key === key);
     const el = this.rows.get(key)?.el;
-    if (m?.status !== "receiving" || !el) return;
+    if (m?.status !== "receiving" || m.held || !el) return;
     m.received = received;
     el.querySelector("progress").value = received;
     el.querySelector(".progress-text").textContent = this.progressText(m);

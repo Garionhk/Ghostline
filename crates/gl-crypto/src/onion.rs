@@ -4,9 +4,13 @@ use data_encoding::{BASE32_NOPAD, BASE64};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha512};
 use sha3::Sha3_256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{Identity, primitives::Secret32};
+use crate::{
+    ChannelKey, CryptoError, Identity, PeerKeys,
+    primitives::{Secret32, dh, hkdf32},
+};
 
 const VERSION: u8 = 3;
 
@@ -47,8 +51,49 @@ impl OnionKey {
     }
 }
 
+/// The key that lets one contact find one onion service. Without it, tor cannot
+/// even tell whether the service is running. Both sides derive it from their
+/// identity keys, so it never has to be sent. Wiped on drop.
+#[derive(Clone)]
+pub struct OnionAuth(Secret32);
+
+impl PartialEq for OnionAuth {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.0.ct_eq(&other.0.0).into()
+    }
+}
+
+impl Eq for OnionAuth {}
+
+impl std::fmt::Debug for OnionAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnionAuth(..)")
+    }
+}
+
+impl OnionAuth {
+    /// The key between us and `peer`, to find the service of `owner`, who is
+    /// one of the two.
+    pub fn new(key: &ChannelKey, peer: &PeerKeys, owner: &PeerKeys) -> Result<Self, CryptoError> {
+        let shared = dh(&key.0, &peer.bundle().dh_key)?;
+        let salt = [owner.bundle().verify_key, owner.bundle().dh_key].concat();
+        Ok(Self(hkdf32(&salt, &shared.0, "tor/client-auth")))
+    }
+
+    /// For the service, in the form of `ADD_ONION ... ClientAuthV3=`.
+    pub fn public(&self) -> String {
+        BASE32_NOPAD.encode(&self.0.public())
+    }
+
+    /// For the caller, in the form of `ONION_CLIENT_AUTH_ADD ... x25519:`.
+    pub fn secret(&self) -> Zeroizing<String> {
+        Zeroizing::new(BASE64.encode(&self.0.0))
+    }
+}
+
 impl Identity {
-    /// Our onion-service key. The address never changes.
+    /// Our onion-service key. The address stays until
+    /// [`Identity::renew_onion`].
     pub fn onion(&self) -> Option<OnionKey> {
         self.onion_seed().map(|seed| OnionKey::new(&seed))
     }
@@ -82,6 +127,33 @@ pub(crate) fn valid_onion(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_sides_derive_the_same_authorisation() {
+        let (ann, bob) = (Identity::generate("Ann"), Identity::generate("Bob"));
+        let eve = Identity::generate("Eve");
+        let key = |me: &Identity, peer: &Identity, owner: &Identity| {
+            OnionAuth::new(&me.channel_key(), &peer.keys(), &owner.keys()).unwrap()
+        };
+        let service = key(&ann, &bob, &ann);
+        let caller = key(&bob, &ann, &ann);
+        assert_eq!(service.public(), caller.public());
+        assert_eq!(service.secret(), caller.secret());
+        assert_eq!(service.public().len(), 52);
+        // One key per direction and per contact.
+        assert_ne!(service.public(), key(&ann, &bob, &bob).public());
+        assert_ne!(service.public(), key(&ann, &eve, &ann).public());
+    }
+
+    #[test]
+    fn the_address_can_be_renewed() {
+        let mut ann = Identity::generate("Ann");
+        let old = ann.onion().unwrap();
+        ann.renew_onion();
+        let new = ann.onion().unwrap();
+        assert_ne!(old.address(), new.address());
+        assert!(valid_onion(new.address()));
+    }
 
     #[test]
     fn known_addresses_are_valid() {

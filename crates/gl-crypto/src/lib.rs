@@ -20,12 +20,12 @@ mod session;
 
 pub use atrest::{AtRestKeys, Purpose};
 pub use card::{Card, valid_name};
-pub use channel::{ChannelKey, Handshake, Opener, Sealer};
+pub use channel::{ChannelKey, Handshake, KemKeys, KemOffer, Opener, Sealer};
 pub use discovery::{DISCOVERY_PERIOD_SECS, DiscoveryKey};
 pub use error::CryptoError;
 pub use identity::{Fingerprint, Identity, PeerKeys};
 pub use keystore::{KdfParams, UnlockKey, create_keystore, unlock_keystore};
-pub use onion::OnionKey;
+pub use onion::{OnionAuth, OnionKey};
 pub use padding::{pad, unpad};
 pub use primitives::random;
 pub use roster::Roster;

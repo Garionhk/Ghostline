@@ -92,9 +92,17 @@ impl Identity {
     pub fn ensure_onion(&mut self) -> bool {
         let missing = self.onion_seed().is_none();
         if missing {
-            self.secrets.onion = Some(random::<32>().to_vec());
+            self.renew_onion();
         }
         missing
+    }
+
+    /// Move to a new onion address. The identity must then be saved.
+    pub fn renew_onion(&mut self) {
+        let new = random::<32>().to_vec();
+        if let Some(mut old) = self.secrets.onion.replace(new) {
+            old.zeroize();
+        }
     }
 
     pub(crate) fn onion_seed(&self) -> Option<Secret32> {

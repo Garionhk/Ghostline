@@ -137,6 +137,11 @@ impl FileStore {
         Ok(<[u8; 32]>::from(hash.finalize()) == info.sha256)
     }
 
+    /// Size on disk; nothing if it does not exist.
+    pub(crate) fn len(&self, id: &FileId) -> u64 {
+        fs::metadata(self.path(id)).map_or(0, |data| data.len())
+    }
+
     pub(crate) fn list(&self) -> io::Result<Vec<FileId>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.dir)? {

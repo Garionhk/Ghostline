@@ -152,7 +152,7 @@ class Friend {
     running.push(this.process);
     friends.push(this);
     createInterface(this.process.stdout).on("line", (line) => (this.lines.push(line), this.all.push(line)));
-    for (const line of [name, "passphrase", "passphrase"]) this.say(line);
+    for (const line of [name, PASSPHRASE, PASSPHRASE, "/lan on"]) this.say(line);
   }
   say(line) {
     this.process.stdin.write(`${line}\n`);
@@ -169,6 +169,7 @@ class Friend {
   }
 }
 
+const PASSPHRASE = "maple tractor violin kettle";
 const step = (text) => console.log(`- ${text}`);
 const same = (a, b, what) => {
   if (a !== b) throw new Error(`${what}: got ${JSON.stringify(a)}, expected ${JSON.stringify(b)}`);
@@ -178,20 +179,38 @@ async function test() {
   const app = await App.start("Ann", 9333);
 
   step("create an identity");
+  await until("the page is loaded", () => app.eval(`!!window.__TAURI__?.core`));
   await app.eval(`window.__TAURI__.core.invoke("set_prefs", { prefs: { locale: "en", autoLockMinutes: 15 } }).then(() => location.reload())`);
   await app.see(".gate h1", "Welcome");
   await app.shot("01-create");
   await app.type(".gate input:first-of-type", "Ann Chan 小安");
   await app.eval(`document.querySelectorAll(".gate input")[1].focus()`);
-  await app.send("Input.insertText", { text: "correct horse" });
+  await app.send("Input.insertText", { text: PASSPHRASE });
   await app.eval(`document.querySelectorAll(".gate input")[2].focus()`);
-  await app.send("Input.insertText", { text: "correct mouse" });
+  await app.send("Input.insertText", { text: "maple tractor violin" });
   await app.press("Enter");
   await app.see(".gate .error", "do not match");
-  await app.type(".gate input:last-of-type", "correct horse");
+  for (const field of [1, 2]) {
+    await app.eval(`(() => { const e = document.querySelectorAll(".gate input")[${field}]; e.focus(); e.select(); })()`);
+    await app.send("Input.insertText", { text: "Ann Chan 小安 1" });
+  }
+  await app.click(".gate button");
+  await app.see(".gate .error", "easy to guess");
+  for (const field of [1, 2]) {
+    await app.eval(`(() => { const e = document.querySelectorAll(".gate input")[${field}]; e.focus(); e.select(); })()`);
+    await app.send("Input.insertText", { text: PASSPHRASE });
+  }
   await app.click(".gate button");
   await app.see(".empty", "No contacts yet");
   await app.shot("02-empty");
+
+  step("the local network is off until turned on");
+  await app.click("#sidebar .icon-btn", "Settings");
+  same(await app.eval(`(async () => (await window.__TAURI__.core.invoke("settings")).lan)()`), false, "local network");
+  await app.click("dialog .toggle", "Local network");
+  await until("it is on", () => app.eval(`window.__TAURI__.core.invoke("settings").then((s) => s.lan)`));
+  await app.press("Escape");
+  await app.gone("dialog");
 
   step("my card");
   await app.click("#me");
@@ -248,6 +267,8 @@ async function test() {
   const fake = join(temp, "fake.png");
   writeFileSync(fake, "this is not a picture");
   bob.say(`/send ${fake}`);
+  await bob.expect("may contain hidden details"); // so it cannot be cleaned either
+  bob.say("y");
   await app.see(".theirs .file .name", "fake.png");
   await app.click(".theirs .file button", "View");
   await app.see("#toast", "cannot be shown");
@@ -264,6 +285,11 @@ async function test() {
     }).observe(document.querySelector(".messages"), { subtree: true, childList: true, characterData: true, attributes: true });
   })()`);
   bob.say(`/send ${big}`);
+  await bob.expect("may contain hidden details");
+  bob.say("y");
+  await app.see(".theirs .file .held", "only if you expect it");
+  await app.shot("04-held");
+  await app.click(".theirs .file .btn", "Receive");
   await until("the file is a third there", () => app.eval(`document.querySelector(".theirs progress")?.value > 1e7`));
   await app.shot("04-progress");
   await until("the file is complete", () => app.eval(`!document.querySelector(".theirs progress") && !!${App.find(".theirs .file .btn", "Save as")} && document.querySelectorAll(".theirs .file")[2]?.querySelectorAll(".btn").length > 0`), 120);
@@ -367,7 +393,7 @@ async function test() {
   await app.press("Enter");
   await app.see(".gate .error", "Wrong passphrase");
   await app.shot("10-locked");
-  await app.type(".gate input", "correct horse");
+  await app.type(".gate input", PASSPHRASE);
   await app.press("Enter");
   await app.see(".chat-row .preview", "asleep");
 
@@ -385,6 +411,16 @@ async function test() {
   await app.type("dialog details textarea", "obfs4 not\u0007valid");
   await app.click("dialog button", "Apply");
   await app.see("#toast", "bridges is not valid");
+  await app.press("Escape");
+
+  step("a new address");
+  const onion = () => app.eval(`window.__TAURI__.core.invoke("chats").then((c) => c.onion)`);
+  const before = await onion();
+  await app.click("#sidebar .icon-btn", "Settings");
+  await app.click("dialog button", "New Tor address");
+  await app.click("dialog button.accent", "New Tor address");
+  await app.see("#toast", "address has changed");
+  if ((await onion()) === before) throw new Error("the address did not change");
   await app.press("Escape");
 
   step("delete a message, leave a conversation");
@@ -411,7 +447,7 @@ async function test() {
   await app.click(".win-btn.close");
   await Promise.race([exited, sleep(8000).then(() => Promise.reject(new Error("it does not close")))]);
   const after = await App.start("Ann", 9334);
-  await after.type(".gate input", "correct horse");
+  await after.type(".gate input", PASSPHRASE);
   await after.press("Enter");
   await after.click(".chat-row", "Weekend hikers");
   await after.see(".theirs .text", "on Sunday");

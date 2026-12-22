@@ -5,8 +5,9 @@
 //! reproduce in a test.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::File,
+    io::Read,
     path::Path,
 };
 
@@ -14,14 +15,21 @@ use gl_crypto::{
     Card, Fingerprint, Identity, KdfParams, UnlockKey, create_keystore, random, unlock_keystore,
 };
 use gl_net::{NetContact, NetEvent, NetIdentity, NetTor, TorStatus, valid_bridge};
-use gl_proto::{Content, Envelope, Frame, MediaInfo, MediaKind, Packet};
+use gl_proto::{
+    Content, Envelope, FEATURE_HOLD, Frame, MAX_ATTACHMENT_SIZE, MediaInfo, MediaKind, Packet,
+    honest_file_name,
+};
 use gl_store::{
     Body, Contact, ContactId, ContactSource, Group, GroupKey, Message, MessageKey, NewContact,
     NewMessage, OutboxEntry, OutboxItem, Settings, Store, StoreError, Thread,
 };
 use tracing::{debug, warn};
 
-use crate::{CoreError, Event, work::Work};
+use crate::{
+    CoreError, Event,
+    metadata::{self, Cleaned},
+    work::{ASK_BEYOND, Work},
+};
 
 /// Unconfirmed packets allowed per contact.
 const WINDOW: u32 = 4;
@@ -49,6 +57,9 @@ pub struct Engine {
     user: Option<User>,
     now: u64,
     online: BTreeSet<Fingerprint>,
+    /// Peers that can wait with an attachment.
+    patient: HashSet<Fingerprint>,
+    ask_beyond: u64,
     /// When we last sent our keys to a contact who seemed to need them.
     announced: HashMap<ContactId, u64>,
     events: Vec<Event>,
@@ -76,6 +87,8 @@ impl Engine {
             user: None,
             now: 0,
             online: BTreeSet::new(),
+            patient: HashSet::new(),
+            ask_beyond: ASK_BEYOND,
             announced: HashMap::new(),
             events: Vec::new(),
             outgoing: Vec::new(),
@@ -85,6 +98,12 @@ impl Engine {
             keep_secs: None,
             next_purge: 0,
         }
+    }
+
+    /// Ask about every attachment once a contact's take up this many bytes.
+    #[doc(hidden)]
+    pub fn limit_space_for_tests(&mut self, bytes: u64) {
+        self.ask_beyond = bytes;
     }
 
     // ---- driving the engine ----
@@ -128,6 +147,15 @@ impl Engine {
             NetEvent::Tor(status) => {
                 self.tor_status = status.clone();
                 self.events.push(Event::Tor(status));
+            }
+            NetEvent::Packet(peer, packet)
+                if let Ok(Packet::Features(f)) = Packet::decode(&packet) =>
+            {
+                if f & FEATURE_HOLD != 0 {
+                    self.patient.insert(peer);
+                } else {
+                    self.patient.remove(&peer);
+                }
             }
             NetEvent::Packet(_, packet) if self.user.is_none() => {
                 // Not confirmed, so the sender keeps it if we have no room.
@@ -375,6 +403,27 @@ impl Engine {
         Ok(onion.map(|key| key.address().to_owned()))
     }
 
+    /// Move to a new onion address. Everyone who knows only the old one, such
+    /// as people removed from the contacts, can no longer tell when we are
+    /// online. Contacts learn the new one when we next reach them.
+    pub fn renew_onion(&mut self) -> Result<(), CoreError> {
+        let user = self.user.as_mut().ok_or(CoreError::Locked)?;
+        user.identity.renew_onion();
+        let blob = user.unlock.seal(&user.identity)?;
+        if let Err(err) = self.store.save_keystore(&blob) {
+            // The stored identity no longer matches the one in memory.
+            self.lock();
+            return Err(err.into());
+        }
+        self.network_changed = true;
+        for peer in self.online.clone() {
+            self.show_card(peer)?;
+        }
+        let contacts = self.store.contacts()?.filter(|c| is_direct(c));
+        self.calls.extend(contacts.map(|c| c.keys.fingerprint()));
+        Ok(())
+    }
+
     /// How Tor is doing.
     pub fn tor_status(&self) -> &TorStatus {
         &self.tor_status
@@ -423,8 +472,20 @@ impl Engine {
     /// have, this updates their address.
     pub fn add_contact(&mut self, card: &str) -> Result<ContactId, CoreError> {
         let card = Card::import(card)?;
-        if card.keys.same_identity(&self.me()?.keys()) {
+        let mine = self.me()?.keys();
+        if card.keys.same_identity(&mine) {
             return Err(CoreError::NotAllowed("this is your own card"));
+        }
+        // With parts of someone else's card, a contact could get in their way.
+        let theirs = card.keys.bundle();
+        let copied = self.store.contacts()?.any(|c| {
+            let known = c.keys.bundle();
+            known.verify_key != theirs.verify_key
+                && (known.dh_key == theirs.dh_key
+                    || c.info.onion.is_some() && c.info.onion == card.onion)
+        });
+        if copied || theirs.dh_key == mine.bundle().dh_key {
+            return Err(StoreError::KeyInUse.into());
         }
         let info = NewContact {
             name: card.name,
@@ -532,14 +593,27 @@ impl Engine {
                 "audio" => MediaKind::Audio,
                 _ => MediaKind::File,
             },
-            filename: filename.ok_or(CoreError::Invalid("file name"))?.to_owned(),
+            filename: honest_file_name(filename.ok_or(CoreError::Invalid("file name"))?),
             mime: mime.essence_str().to_owned(),
             size: 0,
             sha256: [0; 32],
         };
-        let mut file = File::open(path).map_err(StoreError::from)?;
         let new = self.new_message(thread, Body::Media(info))?;
-        self.work(|w| w.send_file(new, &mut file))
+        let content = read_clean(path)?.bytes;
+        self.work(|w| w.send_file(new, &mut content.as_slice()))
+    }
+
+    /// Whether sending this file could tell more than it shows, such as its
+    /// author or a place. What photos and videos say about that is removed
+    /// where possible, but there are formats we cannot clean.
+    pub fn may_reveal(path: &Path) -> Result<bool, CoreError> {
+        Ok(read_clean(path)?.may_reveal)
+    }
+
+    /// Receive an attachment that waits for the user's consent. To refuse it,
+    /// delete the message.
+    pub fn accept_file(&mut self, key: MessageKey) -> Result<(), CoreError> {
+        self.work(|w| w.accept_file(key))
     }
 
     fn new_message(&self, thread: Thread, body: Body) -> Result<NewMessage, CoreError> {
@@ -598,9 +672,7 @@ impl Engine {
 
     /// Delete messages from this device.
     pub fn delete_messages(&mut self, keys: &[MessageKey]) -> Result<(), CoreError> {
-        self.store.delete_messages(keys)?;
-        self.events.push(Event::MessagesDeleted);
-        Ok(())
+        self.work(|w| w.delete_messages(keys))
     }
 
     // ---- groups ----
@@ -665,6 +737,8 @@ impl Engine {
                 announced: &mut self.announced,
                 wanted: &mut wanted,
                 network_changed: &mut network_changed,
+                patient: &self.patient,
+                ask_beyond: self.ask_beyond,
             })
         })?;
         self.events.append(&mut events);
@@ -693,6 +767,8 @@ impl Engine {
     /// has already deleted. It also tells them our onion address.
     fn show_card(&mut self, peer: Fingerprint) -> Result<(), CoreError> {
         if self.contact_with(peer).is_some() {
+            let features = Packet::Features(FEATURE_HOLD).encode()?;
+            self.outgoing.push((peer, features));
             let card = Card::sign(self.me()?, self.store.settings()?.tor)?;
             self.outgoing.push((peer, Packet::Card(card).encode()?));
         }
@@ -776,6 +852,18 @@ impl Engine {
         debug!("sent a packet of {} bytes", packet.len());
         Ok(packet)
     }
+}
+
+fn read_clean(path: &Path) -> Result<Cleaned, CoreError> {
+    let mut content = Vec::new();
+    let file = File::open(path).map_err(StoreError::from)?;
+    file.take(MAX_ATTACHMENT_SIZE + 1)
+        .read_to_end(&mut content)
+        .map_err(StoreError::from)?;
+    if content.len() as u64 > MAX_ATTACHMENT_SIZE {
+        return Err(StoreError::TooLarge.into());
+    }
+    Ok(metadata::clean(content, path))
 }
 
 fn ack_timeout(attempts: u32) -> u64 {

@@ -44,8 +44,10 @@ fn main() {
             commands::message,
             commands::mark_read,
             commands::send_text,
-            commands::attach,
-            commands::send_dropped,
+            commands::choose_files,
+            commands::check_files,
+            commands::send_files,
+            commands::accept_file,
             commands::attachment,
             commands::save_attachment,
             commands::delete_message,
@@ -68,6 +70,7 @@ fn main() {
             commands::settings,
             commands::set_keep,
             commands::set_network,
+            commands::renew_onion,
             commands::set_prefs,
         ])
         .setup(|app| {

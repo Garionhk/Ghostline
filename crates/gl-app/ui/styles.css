@@ -236,6 +236,7 @@ textarea.card { font: 12px/1.5 var(--mono); word-break: break-all; }
 .file progress::-webkit-progress-bar { background: var(--border2); }
 .file progress::-webkit-progress-value { background: var(--accent); }
 .progress-text { font-variant-numeric: tabular-nums; }
+.held { margin: 6px 0 0; font-size: 0.9em; max-width: 36ch; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 7px 0 4px; }
 .actions:empty { display: none; }
 .actions audio { width: 280px; max-width: 100%; height: 36px; }

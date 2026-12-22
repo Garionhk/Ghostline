@@ -13,6 +13,8 @@ use std::{
 
 use tempfile::TempDir;
 
+const PASSPHRASE: &str = "maple tractor violin kettle";
+
 struct Peer {
     name: &'static str,
     /// The tor program, if this peer uses Tor.
@@ -33,7 +35,7 @@ impl Peer {
 
     fn with_tor(name: &'static str, tor: Option<PathBuf>) -> Self {
         let mut peer = Self::launch(name, TempDir::new().unwrap(), tor);
-        for line in [name, "passphrase", "passphrase"] {
+        for line in [name, PASSPHRASE, PASSPHRASE] {
             peer.say(line);
         }
         peer.expect("unlocked");
@@ -84,7 +86,7 @@ impl Peer {
         self.child.wait().unwrap();
         let dir = std::mem::replace(&mut self.dir, TempDir::new().unwrap());
         let mut peer = Self::launch(self.name, dir, self.tor.clone());
-        peer.say("passphrase");
+        peer.say(PASSPHRASE);
         peer.expect("unlocked");
         peer
     }
@@ -160,7 +162,7 @@ fn chat_file_lock_and_crash() {
     ann.say("are you there?");
     ann.expect("are you there?");
     bob.say("/unlock");
-    bob.say("passphrase");
+    bob.say(PASSPHRASE);
     bob.expect("new message in Ann");
     ann.expect("delivered to 1");
 
@@ -170,6 +172,10 @@ fn chat_file_lock_and_crash() {
     fs::write(&source, &data).unwrap();
     ann.say(&format!("/send {}", source.display()));
     ann.expect("[file big.bin");
+    bob.say("/open 1"); // locking closed it
+    let line = bob.expect("/take");
+    let number = &line[line.find('[').unwrap() + 1..line.find(']').unwrap()];
+    bob.say(&format!("/take {number}"));
     std::thread::sleep(Duration::from_millis(400));
     let mut bob = bob.crash();
     let mut ann = ann.crash();
@@ -270,7 +276,7 @@ fn over_the_tor_network() {
     ann.say("while locked");
     ann.expect("while locked");
     bob.say("/unlock");
-    bob.say("passphrase");
+    bob.say(PASSPHRASE);
     bob.expect("new message in Ann");
     note("lock and unlock");
 

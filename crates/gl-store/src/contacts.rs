@@ -99,6 +99,12 @@ impl Store {
         if self.contact_by_key(&keys.bundle().verify_key)?.is_some() {
             return Err(StoreError::DuplicateContact);
         }
+        // Whoever connects is recognised by this key, so a card that contains
+        // someone else's could take over their connections.
+        let dh_key = keys.bundle().dh_key;
+        if self.contacts()?.any(|c| c.keys.bundle().dh_key == dh_key) {
+            return Err(StoreError::KeyInUse);
+        }
         let id = ContactId(self.insert_sealed("contacts", &info)?);
         self.cache(Contact { id, keys, info })?;
         Ok(id)

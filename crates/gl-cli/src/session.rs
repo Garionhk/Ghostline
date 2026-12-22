@@ -3,8 +3,9 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use gl_core::{
-    Body, Contact, ContactId, ContactSource, Core, CoreError, Event, Group, GroupKey, GroupStatus,
-    KdfParams, Message, MessageKey, Status, Thread, TorStatus,
+    Body, Contact, ContactId, ContactSource, Core, CoreError, Engine, Event, Group, GroupKey,
+    GroupStatus, Hold, KdfParams, MIN_PASSPHRASE, Message, MessageKey, Status, Thread, TorStatus,
+    passphrase_is_strong,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +22,7 @@ Type a message and press Enter to send it to the open conversation.
   /open <contact>            open a conversation
   /history                   show the open conversation
   /send <file>               send a file
+  /take <message>            receive a large file that waits for your consent
   /save <message> <file>     save a received file
   /delete <message>          delete a message here
   /timer <seconds|off>       make your messages disappear
@@ -37,6 +39,8 @@ Type a message and press Enter to send it to the open conversation.
   /kick <group> <contact>    remove a member
   /leave <group>             leave a group
 
+  /lan [on|off]              show or change whether the local network is used
+  /address new               move to a new Tor address
   /tor [on|off]              show or change whether Tor is used
   /bridge <line>             reach Tor through this bridge as well
   /bridge off                use no bridges
@@ -47,8 +51,6 @@ Type a message and press Enter to send it to the open conversation.
   /help, /quit
 
 Contacts, groups and messages are given by the number shown in the lists.";
-
-const MIN_PASSPHRASE: usize = 8;
 
 struct Session {
     core: Core,
@@ -107,7 +109,7 @@ impl Session {
             let Some(name) = self.input.ask("Your name: ", false).await else {
                 return Ok(false);
             };
-            let Some(pass) = self.new_passphrase().await else {
+            let Some(pass) = self.new_passphrase(&name).await else {
                 return Ok(false);
             };
             let create = move |e: &mut gl_core::Engine| {
@@ -120,12 +122,16 @@ impl Session {
         }
     }
 
-    async fn new_passphrase(&mut self) -> Option<String> {
+    async fn new_passphrase(&mut self, name: &str) -> Option<String> {
         loop {
             let prompt = format!("New passphrase (at least {MIN_PASSPHRASE} characters): ");
             let first = self.input.ask(&prompt, true).await?;
             if first.chars().count() < MIN_PASSPHRASE {
                 println!("! too short");
+                continue;
+            }
+            if !passphrase_is_strong(&first, name) {
+                println!("! easy to guess; four or more unrelated words work well");
                 continue;
             }
             if self.input.ask("Again: ", true).await? == first {
@@ -173,7 +179,21 @@ impl Session {
             }
             "send" => {
                 let (thread, path) = (self.thread()?, PathBuf::from(rest));
+                if Engine::may_reveal(&path)? {
+                    println!(
+                        "This file may contain hidden details, such as its author or a place."
+                    );
+                    let sure = self.input.ask("Send it anyway? (y/n) ", false).await;
+                    if sure.as_deref().map(str::trim) != Some("y") {
+                        println!("Not sent.");
+                        return Ok(true);
+                    }
+                }
                 self.core.call(move |e| e.send_file(thread, &path)).await?;
+            }
+            "take" => {
+                let key = self.message(first)?;
+                self.core.call(move |e| e.accept_file(key)).await?;
             }
             "save" => {
                 let key = self.message(first)?;
@@ -244,6 +264,26 @@ impl Session {
                 let group = self.group(first).await?.0;
                 self.core.call(move |e| e.leave_group(group)).await?;
             }
+            "lan" => {
+                let on = match first {
+                    "on" | "off" => {
+                        let on = first == "on";
+                        self.core.call(move |e| e.set_lan(on)).await?;
+                        on
+                    }
+                    _ => self.core.call(|e| e.settings()).await?.lan,
+                };
+                let port = self.core.lan_port().filter(|_| on);
+                let port = port.map_or(String::new(), |port| format!(", port {port}"));
+                println!("Local network: {}{port}", if on { "on" } else { "off" });
+            }
+            "address" => {
+                if first != "new" {
+                    return Err(CoreError::Invalid("command, see /help"));
+                }
+                self.core.call(|e| e.renew_onion()).await?;
+                println!("Your address has changed. Contacts learn it when you next connect.");
+            }
             "tor" => {
                 let settings = self.core.call(|e| e.settings()).await?;
                 match first {
@@ -290,7 +330,8 @@ impl Session {
                 let Some(old) = self.input.ask("Current passphrase: ", true).await else {
                     return Ok(false);
                 };
-                let Some(new) = self.new_passphrase().await else {
+                let name = self.core.call(|e| Ok(e.my_name()?.to_owned())).await?;
+                let Some(new) = self.new_passphrase(&name).await else {
                     return Ok(false);
                 };
                 let params = KdfParams::default();
@@ -447,7 +488,9 @@ impl Session {
             Body::Text(text) => clean(text),
             Body::Media(info) => {
                 let done = message.status != Status::Receiving;
-                let hint = if done && message.author.is_some() {
+                let hint = if message.hold != Hold::None {
+                    format!(", /take {number} to receive it or /delete {number}")
+                } else if done && message.author.is_some() {
                     format!(", /save {number} <file>")
                 } else {
                     String::new()
@@ -459,6 +502,8 @@ impl Session {
         let status = match (message.status, message.thread) {
             (Status::Sending, _) => " (waiting)",
             (Status::Delivered, _) => " ✓",
+            (Status::Failed, _) => " (declined)",
+            (Status::Receiving, _) if message.hold != Hold::None => "",
             (Status::Receiving, _) => " (receiving)",
             _ => "",
         };
@@ -488,7 +533,9 @@ impl Session {
             Event::MessageChanged(key) => {
                 let message = self.core.call(move |e| e.message(key)).await?;
                 let number = self.shown.iter().position(|k| *k == key);
-                if let Some(number) = number.filter(|_| message.delivered_to > 0) {
+                if let Some(number) = number.filter(|_| message.status == Status::Failed) {
+                    println!("* [{}] was declined", number + 1);
+                } else if let Some(number) = number.filter(|_| message.delivered_to > 0) {
                     println!("* [{}] delivered to {}", number + 1, message.delivered_to);
                 }
             }
@@ -513,7 +560,7 @@ impl Session {
 fn tor_text(status: &TorStatus) -> String {
     match status {
         TorStatus::Off => "Tor is off".into(),
-        TorStatus::Missing => "Tor is not installed; only the local network works".into(),
+        TorStatus::Missing => "Tor is not installed; only the local network works, see /lan".into(),
         TorStatus::Starting(percent) => format!("Tor is connecting, {percent}%"),
         TorStatus::Ready => "Tor is connected".into(),
         TorStatus::Failed(err) => format!("Tor failed and will be tried again: {}", clean(err)),

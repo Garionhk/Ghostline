@@ -17,7 +17,8 @@ pub struct Settings {
     pub tor: bool,
     /// Bridges to reach the Tor network through.
     pub bridges: Vec<String>,
-    /// Find and connect to contacts on the local network.
+    /// Find and connect to contacts on the local network. Off unless chosen,
+    /// because contacts there learn our IP address.
     pub lan: bool,
 }
 
@@ -28,7 +29,7 @@ impl Default for Settings {
             prekey_rotated_at: 0,
             tor: true,
             bridges: Vec::new(),
-            lan: true,
+            lan: false,
         }
     }
 }
@@ -129,7 +130,7 @@ mod tests {
             .execute("UPDATE settings SET data = ?1", [sealed])
             .unwrap();
         let settings = store.settings().unwrap();
-        assert_eq!((settings.tor, settings.lan), (false, true));
+        assert_eq!((settings.tor, settings.lan), (false, false));
         assert_eq!(settings.bridges, ["1.2.3.4:5"]);
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);

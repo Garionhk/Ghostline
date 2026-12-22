@@ -2,7 +2,8 @@
 
 use gl_core::{
     Body, Contact, ContactId, ContactSource, CoreError, CryptoError, Engine, Event, Group,
-    GroupKey, GroupStatus, MediaKind, Message, MessageKey, Status, StoreError, Thread, TorStatus,
+    GroupKey, GroupStatus, Hold, MediaKind, Message, MessageKey, Status, StoreError, Thread,
+    TorStatus,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -35,6 +36,7 @@ impl From<CoreError> for Error {
                 CryptoError::BadCard | CryptoError::BadSignature | CryptoError::BadKey,
             ) => "bad_card",
             CoreError::Store(StoreError::DuplicateContact) => "duplicate_contact",
+            CoreError::Store(StoreError::KeyInUse) => "key_in_use",
             CoreError::Store(StoreError::TooLarge) => "too_large",
             // These are fixed sentences; translations are looked up by them.
             CoreError::NotAllowed(sentence) => sentence,
@@ -249,6 +251,8 @@ pub struct MessageView {
     size: Option<u64>,
     /// Bytes we have of an incomplete attachment.
     received: Option<u64>,
+    /// It is not received until the user agrees.
+    held: bool,
 }
 
 pub fn message(engine: &Engine, message: Message) -> Result<MessageView> {
@@ -275,6 +279,7 @@ pub fn message(engine: &Engine, message: Message) -> Result<MessageView> {
         },
         delivered_to: message.delivered_to,
         received: message.received,
+        held: message.hold != Hold::None,
         kind,
         text,
         mime: info.as_ref().map(|i| i.mime.clone()),

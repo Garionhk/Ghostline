@@ -156,3 +156,70 @@ async fn contacts_find_each_other_on_the_lan() {
     assert_eq!(a.next().await, NetEvent::Connected(b.fp()));
     assert_eq!(b.next().await, NetEvent::Connected(a.fp()));
 }
+
+/// Blocking every place for callers must not keep contacts out.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_callers_do_not_block_contacts() {
+    let (mut a, mut b) = (Node::new("a", false).await, Node::new("b", false).await);
+    a.know(&[&b]);
+    b.know(&[&a]);
+    let mut open = Vec::new();
+    for _ in 0..200 {
+        let address = ("127.0.0.1", b.net.port());
+        open.push(TcpStream::connect(address).await.unwrap());
+    }
+    a.call(&b);
+    let start = std::time::Instant::now();
+    assert_eq!(a.next().await, NetEvent::Connected(b.fp()));
+    assert_eq!(b.next().await, NetEvent::Connected(a.fp()));
+    // Sooner than any of the silent ones is given up on.
+    assert!(start.elapsed() < Duration::from_secs(10));
+    drop(open);
+}
+
+/// A malicious contact's card may contain the encryption key of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_claimed_by_two_contacts_is_refused() {
+    let (mut a, mut b) = (Node::new("a", false).await, Node::new("b", false).await);
+    a.know(&[&b]);
+    b.know(&[&a, &a]);
+    a.call(&b);
+    a.quiet().await;
+    b.quiet().await;
+}
+
+/// Turning the local network off, or locking, leaves nothing to be seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_network_is_open_only_while_wanted() {
+    let (tx, _events) = mpsc::channel(64);
+    let config = NetConfig {
+        port: 0,
+        loopback: false,
+        discovery: false,
+        tor: None,
+    };
+    let net = Network::start(config, tx).await.unwrap();
+    let id = Identity::generate("me");
+    let identity = |lan| {
+        Some(NetIdentity {
+            key: id.channel_key(),
+            me: id.keys(),
+            contacts: Vec::new(),
+            tor: None,
+            lan,
+        })
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(300));
+    settle().await;
+    assert_eq!(net.lan_port(), None);
+    for off in [identity(false), None] {
+        net.set_identity(identity(true));
+        settle().await;
+        let port = net.lan_port().unwrap();
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+        net.set_identity(off);
+        settle().await;
+        assert_eq!(net.lan_port(), None);
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+}

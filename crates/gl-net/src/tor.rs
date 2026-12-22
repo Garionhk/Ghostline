@@ -5,7 +5,7 @@
 //! by itself if Ghostline crashes.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     env, fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use gl_crypto::OnionKey;
+use gl_crypto::{OnionAuth, OnionKey};
 use gl_proto::ONION_PORT;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -33,6 +33,8 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_MIN: Duration = Duration::from_secs(5);
 const RESTART_MAX: Duration = Duration::from_secs(300);
+/// More would not fit into what tor publishes about a service.
+const MAX_VISITORS: usize = 300;
 const CONTROL_FILE: &str = "control";
 const COOKIE_FILE: &str = "control_auth_cookie";
 
@@ -115,8 +117,12 @@ pub enum TorStatus {
 pub(crate) struct Wish {
     /// Run, using these bridges if any.
     pub(crate) bridges: Option<Vec<String>>,
-    /// Publish this onion service.
+    /// Publish this onion service, if there is someone who may find it.
     pub(crate) onion: Option<OnionKey>,
+    /// Public keys of those who may. Nobody else learns whether it is running.
+    pub(crate) visitors: Vec<String>,
+    /// Our keys for the onion services of others.
+    pub(crate) keys: BTreeMap<String, OnionAuth>,
     /// Destroy tor's data once it has stopped.
     pub(crate) erase: bool,
 }
@@ -419,7 +425,8 @@ async fn operate(
         .await
         .map_err(|_| "does not respond".to_owned())??;
     control.send("TAKEOWNERSHIP").await?;
-    let mut published: Option<OnionKey> = None;
+    let mut published: Option<(OnionKey, Vec<String>)> = None;
+    let mut keys = BTreeMap::new();
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut seconds = 0u32;
@@ -428,15 +435,24 @@ async fn operate(
         if wanted.bridges.as_deref() != Some(bridges) {
             return Ok(());
         }
-        if wanted.onion != published {
-            if let Some(old) = published.take() {
-                let id = old.address().trim_end_matches(".onion").to_owned();
-                control.send(&format!("DEL_ONION {id}")).await?;
+        if wanted.keys != keys {
+            control.use_keys(&keys, &wanted.keys).await?;
+            keys = wanted.keys;
+        }
+        // A service without visitors would be open to everyone.
+        let onion = wanted.onion.filter(|_| !wanted.visitors.is_empty());
+        let onion = onion.map(|onion| (onion, wanted.visitors));
+        if onion != published {
+            // Open connections are not affected.
+            if let Some((old, _)) = published.take() {
+                control
+                    .send(&format!("DEL_ONION {}", service_id(old.address())))
+                    .await?;
             }
-            if let Some(onion) = wanted.onion {
-                control.publish(&onion, listener).await?;
-                published = Some(onion);
+            if let Some((onion, visitors)) = &onion {
+                control.publish(onion, visitors, listener).await?;
             }
+            published = onion;
         }
         tokio::select! {
             changed = wish.changed() => if changed.is_err() { return Ok(()) },
@@ -464,6 +480,12 @@ async fn operate(
             }
         }
     }
+}
+
+const REFUSED: &str = "refused";
+
+fn service_id(address: &str) -> &str {
+    address.trim_end_matches(".onion")
 }
 
 /// Tor's control connection.
@@ -512,8 +534,9 @@ impl Control {
                 else {
                     return Err(format!("unexpected reply to {name}"));
                 };
-                if code != "250" {
-                    return Err(format!("refused {name}: {text}"));
+                // 251 and 252 are successes with a remark.
+                if !code.starts_with("25") {
+                    return Err(format!("{REFUSED} {name}: {text}"));
                 }
                 reply.push(text.to_owned());
                 if kind == " " {
@@ -526,11 +549,24 @@ impl Control {
             .map_err(|_| format!("did not answer {name}"))?
     }
 
-    async fn publish(&mut self, onion: &OnionKey, listener: u16) -> Result<(), Failure> {
-        let command = zeroize::Zeroizing::new(format!(
-            "ADD_ONION ED25519-V3:{} Flags=DiscardPK Port={ONION_PORT},127.0.0.1:{listener}",
+    /// Publish a service that only `visitors` can find.
+    async fn publish(
+        &mut self,
+        onion: &OnionKey,
+        visitors: &[String],
+        listener: u16,
+    ) -> Result<(), Failure> {
+        let mut command = zeroize::Zeroizing::new(format!(
+            "ADD_ONION ED25519-V3:{} Flags=DiscardPK,V3Auth Port={ONION_PORT},127.0.0.1:{listener}",
             onion.secret()
         ));
+        if visitors.len() > MAX_VISITORS {
+            warn!("too many contacts: some can only be called, not call us");
+        }
+        for visitor in visitors.iter().take(MAX_VISITORS) {
+            command.push_str(" ClientAuthV3=");
+            command.push_str(visitor);
+        }
         let reply = self.send(&command).await?;
         let id = reply
             .iter()
@@ -539,6 +575,34 @@ impl Control {
             return Err("published a different address than expected".into());
         }
         info!("onion service published");
+        Ok(())
+    }
+
+    /// Tell tor which keys open which onion services.
+    async fn use_keys(
+        &mut self,
+        old: &BTreeMap<String, OnionAuth>,
+        new: &BTreeMap<String, OnionAuth>,
+    ) -> Result<(), Failure> {
+        let gone = old.keys().filter(|address| !new.contains_key(*address));
+        let mut commands: Vec<_> = gone
+            .map(|address| format!("ONION_CLIENT_AUTH_REMOVE {}", service_id(address)))
+            .map(zeroize::Zeroizing::new)
+            .collect();
+        for (address, key) in new.iter().filter(|(a, key)| old.get(*a) != Some(key)) {
+            commands.push(zeroize::Zeroizing::new(format!(
+                "ONION_CLIENT_AUTH_ADD {} x25519:{}",
+                service_id(address),
+                *key.secret()
+            )));
+        }
+        for command in commands {
+            match self.send(&command).await {
+                // An unusable address concerns only that contact.
+                Err(err) if err.starts_with(REFUSED) => warn!("tor: {err}"),
+                result => drop(result?),
+            }
+        }
         Ok(())
     }
 

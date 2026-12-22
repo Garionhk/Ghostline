@@ -370,9 +370,7 @@ async function onFiles([kind, names]) {
   if (kind !== "drop" || !canSend || !names.length) return;
   const { thread, name } = view.chat;
   const text = t("chat.drop_confirm", { files: names.join(", "), name });
-  if (await dialogs.confirm(t("chat.attach"), text, t("chat.send"), false)) {
-    await attempt(() => api("send_dropped", { thread }));
-  }
+  await attempt(() => dialogs.sendFiles(thread, text));
 }
 
 // ---- start ----

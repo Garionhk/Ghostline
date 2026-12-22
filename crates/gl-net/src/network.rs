@@ -1,18 +1,21 @@
 //! Keeps connections to contacts.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use gl_crypto::{ChannelKey, DiscoveryKey, Fingerprint, OnionKey, PeerKeys};
+use gl_crypto::{ChannelKey, DiscoveryKey, Fingerprint, OnionAuth, OnionKey, PeerKeys, random};
 use gl_proto::ONION_PORT;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
 use tokio_socks::tcp::Socks5Stream;
@@ -20,17 +23,23 @@ use tracing::{debug, warn};
 
 use crate::{
     discovery::{Discovery, Sighting},
-    link::{self, LinkError, Reader, Stream, Writer},
+    link::{self, Connection, LinkError, Stream},
     tor::{self, State, TorProgram, TorStatus, Wish},
 };
 
 /// Generous, because Tor can take seconds for each step.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const LAN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time to find a contact's onion service and build a path to it.
 const TOR_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Callers allowed to be mid-handshake at once.
+/// Callers allowed to be mid-handshake at once, separately for the local
+/// network and for Tor.
 const MAX_STRANGERS: usize = 32;
+/// The same for a single device on the local network.
+const MAX_STRANGERS_PER_IP: usize = 4;
+/// Wait before trying again to open the local network.
+const LAN_RETRY: Duration = Duration::from_secs(30);
 /// Both sides may call each other at the same time; more is a leftover.
 const MAX_LINKS_PER_PEER: usize = 2;
 const RETRY_MIN: Duration = Duration::from_secs(2);
@@ -41,9 +50,10 @@ const TOR_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How to run the network.
 #[derive(Debug, Clone)]
 pub struct NetConfig {
-    /// TCP port to listen on; 0 picks a free one.
+    /// TCP port to listen on for the local network, or on loopback with
+    /// `loopback`; 0 picks a free one.
     pub port: u16,
-    /// Listen on loopback only (for tests).
+    /// Never listen on the local network, only on loopback (for tests).
     pub loopback: bool,
     /// Find contacts on the LAN with mDNS.
     pub discovery: bool,
@@ -113,25 +123,19 @@ enum Command {
 pub struct Network {
     commands: mpsc::UnboundedSender<Command>,
     port: u16,
+    lan_port: Arc<AtomicU16>,
 }
 
 impl Network {
-    /// Start listening. Nobody can connect until [`Network::set_identity`].
+    /// Start, reachable only from this computer. Nobody can connect, and
+    /// nothing is visible to the local network, until
+    /// [`Network::set_identity`].
     pub async fn start(config: NetConfig, events: mpsc::Sender<NetEvent>) -> io::Result<Self> {
-        let ip = if config.loopback {
-            Ipv4Addr::LOCALHOST
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        };
-        let listener = TcpListener::bind((ip, config.port)).await?;
+        // Our own tor process hands over its callers here.
+        let port = if config.loopback { config.port } else { 0 };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
         let port = listener.local_addr()?.port();
-        let discovery = if config.discovery {
-            Discovery::start()
-                .inspect_err(|err| warn!("LAN discovery is unavailable: {err}"))
-                .ok()
-        } else {
-            None
-        };
+        let lan_port = Arc::new(AtomicU16::new(0));
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (internal, internal_rx) = mpsc::channel(64);
         let (wish, wish_rx) = watch::channel(Wish::default());
@@ -146,11 +150,16 @@ impl Network {
             tokio::spawn(tor::supervise(program, port, wish_rx, tor_tx));
         }
         let manager = Manager {
-            port,
             events,
             internal,
-            discovery,
-            strangers: Arc::new(Semaphore::new(MAX_STRANGERS)),
+            lan: None,
+            lan_allowed: !config.loopback,
+            lan_wanted_port: config.port,
+            lan_port: lan_port.clone(),
+            lan_retry: Instant::now(),
+            discovery: config.discovery,
+            lan_strangers: Strangers::default(),
+            tor_strangers: Strangers::default(),
             identity: None,
             links: HashMap::new(),
             next_link: 0,
@@ -162,16 +171,26 @@ impl Network {
             stopping: Vec::new(),
         };
         tokio::spawn(manager.run(listener, command_rx, internal_rx, tor_rx));
-        Ok(Self { commands, port })
+        Ok(Self {
+            commands,
+            port,
+            lan_port,
+        })
     }
 
-    /// The TCP port we listen on.
+    /// The TCP port we listen on for this computer only.
     pub fn port(&self) -> u16 {
         self.port
     }
 
+    /// The TCP port open to the local network, if it is.
+    pub fn lan_port(&self) -> Option<u16> {
+        Some(self.lan_port.load(Ordering::Relaxed)).filter(|port| *port != 0)
+    }
+
     /// Change who we are and who may connect. With `None` existing connections
-    /// stay open, but no new ones are made and we stop advertising.
+    /// stay open, but no new ones are made, and the local network neither sees
+    /// us nor finds an open port.
     pub fn set_identity(&self, identity: Option<NetIdentity>) {
         let _ = self.commands.send(Command::Identity(identity));
     }
@@ -203,13 +222,71 @@ impl Network {
 
 type LinkId = u64;
 
+/// How a connection was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// From this computer, or to an address the user entered.
+    Direct,
+    /// Found through the local network.
+    Lan,
+    Tor,
+}
+
+/// Callers who have not proven yet that they are a contact.
+#[derive(Default)]
+struct Strangers(Vec<(IpAddr, oneshot::Sender<()>)>);
+
+impl Strangers {
+    /// Make room for a new caller. If too many are waiting, a random one has to
+    /// go: someone who blocks us has to keep up with every honest caller,
+    /// instead of only once taking all places. The result ends early if that
+    /// happens to the new caller.
+    fn admit(&mut self, from: IpAddr, per_ip: usize) -> oneshot::Receiver<()> {
+        self.0.retain(|(_, evict)| !evict.is_closed());
+        let same: Vec<_> = (0..self.0.len()).filter(|i| self.0[*i].0 == from).collect();
+        let pick = |n: usize| usize::from(u16::from_be_bytes(random())) % n;
+        if same.len() >= per_ip {
+            self.0.swap_remove(same[pick(same.len())]);
+        } else if self.0.len() >= MAX_STRANGERS {
+            self.0.swap_remove(pick(self.0.len()));
+        }
+        let (evict, evicted) = oneshot::channel();
+        self.0.push((from, evict));
+        evicted
+    }
+}
+
+/// Everything the local network can see of us.
+struct Lan {
+    listener: TcpListener,
+    port: u16,
+    discovery: Option<Discovery>,
+}
+
+impl Lan {
+    async fn open(port: u16, discover: bool) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
+        let port = listener.local_addr()?.port();
+        let discovery = discover.then(Discovery::start).and_then(|result| {
+            result
+                .inspect_err(|err| warn!("LAN discovery is unavailable: {err}"))
+                .ok()
+        });
+        Ok(Self {
+            listener,
+            port,
+            discovery,
+        })
+    }
+}
+
 enum Internal {
     Linked {
         peer: Fingerprint,
         id: LinkId,
         /// Dropping this closes the link.
         queue: mpsc::UnboundedSender<Vec<u8>>,
-        direct: bool,
+        via: Via,
     },
     Unlinked {
         peer: Fingerprint,
@@ -226,8 +303,14 @@ enum Internal {
 struct Link {
     id: LinkId,
     queue: mpsc::UnboundedSender<Vec<u8>>,
+    via: Via,
+}
+
+impl Link {
     /// Not through Tor.
-    direct: bool,
+    fn is_direct(&self) -> bool {
+        self.via != Via::Tor
+    }
 }
 
 /// How to reach a contact.
@@ -261,11 +344,18 @@ impl Route {
 }
 
 struct Manager {
-    port: u16,
     events: mpsc::Sender<NetEvent>,
     internal: mpsc::Sender<Internal>,
-    discovery: Option<Discovery>,
-    strangers: Arc<Semaphore>,
+    /// Open only while unlocked and wanted by the user.
+    lan: Option<Lan>,
+    lan_allowed: bool,
+    lan_wanted_port: u16,
+    lan_port: Arc<AtomicU16>,
+    lan_retry: Instant,
+    /// Whether to use mDNS on the local network.
+    discovery: bool,
+    lan_strangers: Strangers,
+    tor_strangers: Strangers,
     identity: Option<Arc<NetIdentity>>,
     links: HashMap<Fingerprint, Vec<Link>>,
     next_link: LinkId,
@@ -297,17 +387,22 @@ impl Manager {
                 },
                 Some(event) = internal.recv() => self.internal(event).await,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, from)) => self.answer(stream, from),
+                    Ok((stream, from)) => self.answer(stream, from.ip(), false),
                     // For example too many open files; do not spin.
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 },
-                sighting = sighting(self.discovery.as_ref()) => self.sighted(sighting),
+                accepted = lan_caller(self.lan.as_ref()) => match accepted {
+                    Ok((stream, from)) => self.answer(stream, from.ip(), true),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                },
+                sighting = sighting(self.lan.as_ref()) => self.sighted(sighting),
                 Ok(()) = tor.changed() => {
                     let state = tor.borrow_and_update().clone();
                     self.tor_changed(state).await;
                 }
                 _ = tick.tick() => {}
             }
+            self.open_or_close_lan().await;
             self.advertise();
             self.call_contacts();
         }
@@ -335,12 +430,15 @@ impl Manager {
                         self.links.remove(&peer);
                         self.emit(NetEvent::Disconnected(peer)).await;
                     }
+                    if !identity.lan {
+                        self.leave_lan().await;
+                    }
                     self.match_services();
                 }
             }
             Command::Send(to, packet) => {
                 let links = self.links.get(&to).map_or(&[][..], |links| links);
-                let direct = links.iter().rev().find(|link| link.direct);
+                let direct = links.iter().rev().find(|link| link.is_direct());
                 if let Some(link) = direct.or(links.last()) {
                     let _ = link.queue.send(packet);
                 }
@@ -375,7 +473,7 @@ impl Manager {
                 peer,
                 id,
                 queue,
-                direct,
+                via,
             } => {
                 let route = self.routes.entry(peer).or_default();
                 route.calling = false;
@@ -385,14 +483,15 @@ impl Manager {
                     .identity
                     .as_ref()
                     .is_some_and(|me| me.contacts.iter().any(|c| c.keys.fingerprint() == peer));
-                if !welcome {
+                let allowed = via != Via::Lan || self.identity.as_ref().is_some_and(|me| me.lan);
+                if !welcome || !allowed {
                     return;
                 }
                 let links = self.links.entry(peer).or_default();
                 let first = links.is_empty();
-                links.push(Link { id, queue, direct });
+                links.push(Link { id, queue, via });
                 if links.len() > MAX_LINKS_PER_PEER {
-                    let slow = links.iter().position(|link| !link.direct);
+                    let slow = links.iter().position(|link| !link.is_direct());
                     links.remove(slow.unwrap_or(0));
                 }
                 if first {
@@ -451,14 +550,20 @@ impl Manager {
             self.tor_changed(State::new(status)).await;
             return;
         }
+        let keys = self.identity.as_ref().filter(|me| me.tor.is_some());
+        let (visitors, keys) = keys.map(|me| onion_keys(me)).unwrap_or_default();
         self.wish.send_if_modified(|wish| {
             let new = match wanted {
                 None => Wish {
                     onion: None,
+                    visitors,
+                    keys,
                     ..wish.clone()
                 },
                 Some(tor) => Wish {
                     onion: tor.as_ref().map(|tor| tor.onion.clone()),
+                    visitors,
+                    keys,
                     bridges: tor.map(|tor| tor.bridges),
                     erase: false,
                 },
@@ -490,28 +595,38 @@ impl Manager {
 
     // ---- connecting ----
 
-    fn answer(&mut self, stream: TcpStream, from: SocketAddr) {
-        let (Some(identity), Ok(permit)) = (
-            self.identity.clone(),
-            self.strangers.clone().try_acquire_owned(),
-        ) else {
+    fn answer(&mut self, stream: TcpStream, from: IpAddr, lan: bool) {
+        let Some(identity) = self.identity.clone() else {
             return;
         };
         let id = self.new_link_id();
         let internal = self.internal.clone();
-        // Callers through Tor arrive from our own tor process.
-        let direct = identity.tor.is_none() || !from.ip().is_loopback();
-        if !identity.lan && !from.ip().is_loopback() {
-            return;
-        }
+        let (via, evicted, patience) = if lan {
+            let evicted = self.lan_strangers.admit(from, MAX_STRANGERS_PER_IP);
+            (Via::Lan, evicted, LAN_HANDSHAKE_TIMEOUT)
+        } else {
+            // Callers through Tor arrive from our own tor process.
+            let via = match identity.tor {
+                Some(_) => Via::Tor,
+                None => Via::Direct,
+            };
+            let evicted = self.tor_strangers.admit(from, MAX_STRANGERS);
+            (via, evicted, HANDSHAKE_TIMEOUT)
+        };
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
             let contacts = identity.contacts.iter().map(|c| &c.keys);
             let call = link::answer(stream, &identity.key, contacts);
-            match timeout(HANDSHAKE_TIMEOUT, call).await {
-                Ok(Ok((peer, reader, writer))) => {
-                    drop(permit);
-                    serve(peer.fingerprint(), id, direct, reader, writer, internal).await;
+            let result = tokio::select! {
+                result = timeout(patience, call) => result,
+                _ = evicted => {
+                    debug!("too many callers, dropped one");
+                    return;
+                }
+            };
+            match result {
+                Ok(Ok((peer, connection))) => {
+                    serve(peer.fingerprint(), id, via, connection, internal).await;
                 }
                 Ok(Err(err)) => debug!("refused a caller: {err}"),
                 Err(_) => debug!("a caller was too slow"),
@@ -531,11 +646,12 @@ impl Manager {
             // A connection through Tor is replaced once a direct one works.
             let onion = onion.filter(|_| links.is_empty());
             let mut addresses = Vec::new();
-            if !links.iter().any(|link| link.direct) {
+            if !links.iter().any(|link| link.is_direct()) {
                 let route = self.routes.get(&peer);
                 let known = route.map(|r| {
+                    let fixed = r.fixed.iter().map(|address| (*address, Via::Direct));
                     let found = r.found.iter().filter(|_| identity.lan);
-                    r.fixed.iter().chain(found).copied()
+                    fixed.chain(found.map(|address| (*address, Via::Lan)))
                 });
                 addresses.extend(known.into_iter().flatten());
             }
@@ -551,18 +667,18 @@ impl Manager {
             let internal = self.internal.clone();
             let (identity, keys) = (identity.clone(), contact.keys.clone());
             tokio::spawn(async move {
-                for address in addresses {
+                for (address, via) in addresses {
                     match call(address, &identity.key, &keys).await {
-                        Ok((reader, writer)) => {
-                            return serve(peer, id, true, reader, writer, internal).await;
+                        Ok(connection) => {
+                            return serve(peer, id, via, connection, internal).await;
                         }
                         Err(err) => debug!("could not reach a contact directly: {err}"),
                     }
                 }
                 if let Some((onion, socks)) = onion {
                     match call_onion(&onion, socks, &identity.key, &keys).await {
-                        Ok((reader, writer)) => {
-                            return serve(peer, id, false, reader, writer, internal).await;
+                        Ok(connection) => {
+                            return serve(peer, id, Via::Tor, connection, internal).await;
                         }
                         Err(err) => debug!("could not reach a contact over Tor: {err}"),
                     }
@@ -577,10 +693,55 @@ impl Manager {
         self.next_link
     }
 
-    // ---- discovery ----
+    // ---- local network ----
+
+    /// The port and mDNS are open only while they are wanted, so that turning
+    /// the local network off, or locking, makes us silent.
+    async fn open_or_close_lan(&mut self) {
+        let wanted = self.lan_allowed && self.identity.as_ref().is_some_and(|me| me.lan);
+        if !wanted && self.lan.is_some() {
+            self.lan = None;
+            self.lan_port.store(0, Ordering::Relaxed);
+            self.lan_retry = Instant::now();
+            self.services.clear();
+            for route in self.routes.values_mut() {
+                route.found.clear();
+            }
+        } else if wanted && self.lan.is_none() && self.lan_retry <= Instant::now() {
+            match Lan::open(self.lan_wanted_port, self.discovery).await {
+                Ok(lan) => {
+                    self.lan_port.store(lan.port, Ordering::Relaxed);
+                    self.lan = Some(lan);
+                }
+                Err(err) => {
+                    warn!("cannot open the local network: {err}");
+                    self.lan_retry = Instant::now() + LAN_RETRY;
+                }
+            }
+        }
+    }
+
+    /// Close the connections that were made through the local network.
+    async fn leave_lan(&mut self) {
+        let mut gone = Vec::new();
+        self.links.retain(|peer, links| {
+            links.retain(|link| link.via != Via::Lan);
+            if links.is_empty() {
+                gone.push(*peer);
+            }
+            !links.is_empty()
+        });
+        for peer in gone {
+            self.routes.entry(peer).or_default().try_now();
+            self.emit(NetEvent::Disconnected(peer)).await;
+        }
+    }
 
     fn advertise(&mut self) {
-        let Some(discovery) = &mut self.discovery else {
+        let Some(lan) = &mut self.lan else {
+            return;
+        };
+        let Some(discovery) = &mut lan.discovery else {
             return;
         };
         let tag = self
@@ -588,7 +749,7 @@ impl Manager {
             .as_ref()
             .filter(|me| me.lan)
             .map(|me| DiscoveryKey::new(&me.me).tag(unix_time()));
-        if let Err(err) = discovery.advertise(tag, self.port) {
+        if let Err(err) = discovery.advertise(tag, lan.port) {
             warn!("could not advertise on the LAN: {err}");
         }
     }
@@ -638,20 +799,43 @@ impl Manager {
     }
 }
 
-async fn sighting(discovery: Option<&Discovery>) -> Sighting {
-    match discovery {
+/// For our onion service: who may find it. For calling: which key opens which
+/// contact's onion service.
+fn onion_keys(me: &NetIdentity) -> (Vec<String>, BTreeMap<String, OnionAuth>) {
+    let mut visitors = Vec::new();
+    let mut keys = BTreeMap::new();
+    for contact in &me.contacts {
+        if let Ok(auth) = OnionAuth::new(&me.key, &contact.keys, &me.me) {
+            visitors.push(auth.public());
+        }
+        if let Some(onion) = &contact.onion
+            && let Ok(auth) = OnionAuth::new(&me.key, &contact.keys, &contact.keys)
+        {
+            keys.entry(onion.clone()).or_insert(auth);
+        }
+    }
+    (visitors, keys)
+}
+
+async fn lan_caller(lan: Option<&Lan>) -> io::Result<(TcpStream, SocketAddr)> {
+    match lan {
+        Some(lan) => lan.listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sighting(lan: Option<&Lan>) -> Sighting {
+    match lan.and_then(|lan| lan.discovery.as_ref()) {
         Some(discovery) => discovery.next().await,
         None => std::future::pending().await,
     }
 }
 
-type Halves<S> = (Reader<S>, Writer<S>);
-
 async fn call(
     address: SocketAddr,
     key: &ChannelKey,
     contact: &PeerKeys,
-) -> Result<Halves<TcpStream>, LinkError> {
+) -> Result<Connection<TcpStream>, LinkError> {
     let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??;
     let _ = stream.set_nodelay(true);
     timeout(HANDSHAKE_TIMEOUT, link::call(stream, key, contact)).await?
@@ -662,7 +846,7 @@ async fn call_onion(
     socks: SocketAddr,
     key: &ChannelKey,
     contact: &PeerKeys,
-) -> Result<Halves<Socks5Stream<TcpStream>>, LinkError> {
+) -> Result<Connection<Socks5Stream<TcpStream>>, LinkError> {
     // Tor resolves the name. A different user name per contact makes it use
     // separate paths, so that nobody can tell our contacts belong together.
     let isolation = contact.fingerprint().to_string();
@@ -677,20 +861,27 @@ async fn call_onion(
 async fn serve<S: Stream>(
     peer: Fingerprint,
     id: LinkId,
-    direct: bool,
-    reader: Reader<S>,
-    writer: Writer<S>,
+    via: Via,
+    connection: Connection<S>,
     internal: mpsc::Sender<Internal>,
 ) {
+    let Connection {
+        reader,
+        writer,
+        early,
+    } = connection;
     let (queue, queued) = mpsc::unbounded_channel();
     let linked = Internal::Linked {
         peer,
         id,
         queue,
-        direct,
+        via,
     };
     if internal.send(linked).await.is_err() {
         return;
+    }
+    if let Some(packet) = early.filter(|packet| !packet.is_empty()) {
+        let _ = internal.send(Internal::Packet { peer, id, packet }).await;
     }
     let read = reader.run(|packet| {
         let event = Internal::Packet { peer, id, packet };

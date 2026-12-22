@@ -91,6 +91,11 @@ or in `pluggable_transports` below it. The Tor Expert Bundle from
 `GHOSTLINE_TOR=<path of tor> cargo test -p gl-cli -- --ignored` tests over the real
 Tor network.
 
+## Security
+
+[docs/SECURITY.md](docs/SECURITY.md) says what Ghostline protects against, what it does
+not, and how to use it safely. **Nobody independent has reviewed it yet.**
+
 ## Try it on two computers
 
 1. Make the portable version and copy `dist/Ghostline` to both computers, before starting
@@ -99,11 +104,12 @@ Tor network.
    private networks.
 3. Click your name at the bottom left, copy the card and send it to the other computer.
    There, press **+** and paste it. Do this in both directions.
-4. Both are shown as online: within seconds on the same network, within a minute or two
-   over Tor.
+4. Both are shown as online within a minute or two. To connect directly on the same
+   network, turn on "Local network" in the settings of both; it is off at first.
 
 `ghostline-cli` does the same in a terminal; `/help` lists its commands, and
-`/connect 1 <ip>:<port>` helps on networks where automatic discovery does not work.
+`/connect 1 <ip>:<port>` helps on networks where automatic discovery does not work
+(`/lan` shows the port).
 
 ## License
 

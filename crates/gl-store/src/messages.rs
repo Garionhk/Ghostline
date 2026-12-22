@@ -2,7 +2,7 @@
 
 use std::io::Read;
 
-use gl_proto::{MediaInfo, MsgId};
+use gl_proto::{CHUNK_SIZE, MediaInfo, MsgId};
 use rusqlite::{OptionalExtension, Params, Row, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -109,12 +109,25 @@ pub struct Message {
     pub ttl: Option<u32>,
     /// How many recipients confirmed it (ours only).
     pub delivered_to: u32,
+    /// Whether an incoming attachment waits for the user to accept it.
+    pub hold: Hold,
     /// Attachment file.
     pub file: Option<FileId>,
     /// Bytes of the attachment we have, if it is still incomplete.
     pub received: Option<u64>,
     /// Content.
     pub body: Body,
+}
+
+/// Whether an incoming attachment waits for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// No.
+    None = 0,
+    /// Yes. What arrives of it is thrown away.
+    Waiting = 1,
+    /// Yes, and its sender knows.
+    Told = 2,
 }
 
 /// What we know about an incoming message id.
@@ -144,7 +157,7 @@ pub enum ChunkOutcome {
 
 const COLUMNS: &str =
     "id, msg_id, contact, grp, outgoing, status, read, ts, expires_at, file, body,
-    (SELECT count(*) FROM receipts WHERE message = messages.id), ttl, have";
+    (SELECT count(*) FROM receipts WHERE message = messages.id), ttl, have, held";
 
 /// Messages still on their way: ours that someone has not confirmed yet, and
 /// attachments we have only partly. They are never deleted on their own.
@@ -364,6 +377,11 @@ impl Store {
                 .map(|f| FileId::parse(&f).ok_or(StoreError::Damaged("file name")))
                 .transpose()?,
             body,
+            hold: match row.get(14)? {
+                0i64 => Hold::None,
+                1 => Hold::Waiting,
+                _ => Hold::Told,
+            },
             delivered_to: row.get(11)?,
             ttl: row.get(12)?,
         })
@@ -409,17 +427,10 @@ impl Store {
         msg_id: &MsgId,
         now: u64,
     ) -> Result<Option<MessageKey>, StoreError> {
-        if matches!(thread, Thread::Contact(id) if id != from) {
+        let Some(MessageKey(key)) = self.own_message(thread, from, msg_id)? else {
             return Ok(None);
-        }
-        let (filter, id) = thread_filter(thread);
-        let sql = format!("SELECT id FROM messages WHERE {filter} AND outgoing AND msg_id = ?2");
+        };
         self.atomic(|s| {
-            let key: Option<i64> = s
-                .conn
-                .query_row(&sql, params![id, msg_id], |r| r.get(0))
-                .optional()?;
-            let Some(key) = key else { return Ok(None) };
             s.conn.execute(
                 "INSERT OR IGNORE INTO receipts VALUES (?1, ?2)",
                 [key, from.0],
@@ -436,11 +447,123 @@ impl Store {
         })
     }
 
+    /// One of our messages in `thread`, as named by its recipient `from`.
+    fn own_message(
+        &self,
+        thread: Thread,
+        from: ContactId,
+        msg_id: &MsgId,
+    ) -> Result<Option<MessageKey>, StoreError> {
+        if matches!(thread, Thread::Contact(id) if id != from) {
+            return Ok(None);
+        }
+        let (filter, id) = thread_filter(thread);
+        let sql = format!("SELECT id FROM messages WHERE {filter} AND outgoing AND msg_id = ?2");
+        let key = self
+            .conn
+            .query_row(&sql, params![id, msg_id], |r| r.get(0))
+            .optional()?;
+        Ok(key.map(MessageKey))
+    }
+
+    /// `from` wants our attachment only later: do not send it before `until`,
+    /// or send it now.
+    pub fn delay_attachment(
+        &mut self,
+        thread: Thread,
+        from: ContactId,
+        msg_id: &MsgId,
+        until: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if let Some(key) = self.own_message(thread, from, msg_id)? {
+            self.conn.execute(
+                "UPDATE outbox SET attempts = 0, next_retry = ?3
+                 WHERE message = ?1 AND recipient = ?2",
+                params![key.0, from.0, sql_time(until.unwrap_or(0))],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `from` does not want our attachment: stop sending it to them.
+    pub fn attachment_declined(
+        &mut self,
+        thread: Thread,
+        from: ContactId,
+        msg_id: &MsgId,
+        now: u64,
+    ) -> Result<Option<MessageKey>, StoreError> {
+        let Some(key) = self.own_message(thread, from, msg_id)? else {
+            return Ok(None);
+        };
+        self.atomic(|s| {
+            s.unqueue(key, from)?;
+            if matches!(thread, Thread::Contact(_)) {
+                s.set_status(key, Status::Failed)?;
+                s.start_timer(key, now)?;
+            }
+            Ok(Some(key))
+        })
+    }
+
+    /// Remove what is queued for `recipient` about a message.
+    pub fn unqueue(&mut self, key: MessageKey, recipient: ContactId) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE message = ?1 AND recipient = ?2",
+            [key.0, recipient.0],
+        )?;
+        Ok(())
+    }
+
+    /// Change whether an incoming attachment waits for the user.
+    pub fn set_hold(&mut self, key: MessageKey, hold: Hold) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET held = ?2 WHERE id = ?1 AND NOT outgoing",
+            [key.0, hold as i64],
+        )?;
+        Ok(())
+    }
+
+    /// An attachment from `from` that is not complete.
+    pub fn incoming(
+        &self,
+        thread: Thread,
+        from: ContactId,
+        msg_id: &MsgId,
+    ) -> Result<Option<Message>, StoreError> {
+        let (filter, id) = thread_filter(thread);
+        let sql = format!(
+            "SELECT {COLUMNS} FROM messages
+             WHERE {filter} AND contact = ?2 AND NOT outgoing AND msg_id = ?3 AND status = 4"
+        );
+        let mut found = self.query_messages(&sql, params![id, from.0, msg_id])?;
+        Ok(found.pop())
+    }
+
+    /// Space used by the attachments a contact has sent us, or will use once
+    /// those that were accepted are complete.
+    pub fn space_used_by(&self, contact: ContactId) -> Result<u64, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file, ifnull(length(have), 0) FROM messages
+             WHERE contact = ?1 AND NOT outgoing AND file IS NOT NULL AND held = 0",
+        )?;
+        let rows = stmt.query_map([contact.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut sum = 0u64;
+        for row in rows {
+            let (file, chunks): (String, i64) = row?;
+            let expected = chunks.unsigned_abs() * CHUNK_SIZE as u64;
+            let actual = FileId::parse(&file).map_or(0, |file| self.files.len(&file));
+            sum = sum.saturating_add(actual.max(expected));
+        }
+        Ok(sum)
+    }
+
     /// Number of messages the user has not seen.
     pub fn unread(&self, thread: Thread) -> Result<u32, StoreError> {
         let (filter, id) = thread_filter(thread);
         let sql = format!(
-            "SELECT count(*) FROM messages WHERE {filter} AND NOT read AND status <> {}",
+            "SELECT count(*) FROM messages
+             WHERE {filter} AND NOT read AND (status <> {} OR held <> 0)",
             Status::Receiving as i64
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
@@ -451,7 +574,8 @@ impl Store {
     pub fn mark_read(&mut self, thread: Thread) -> Result<(), StoreError> {
         let (filter, id) = thread_filter(thread);
         let sql = format!(
-            "UPDATE messages SET read = 1 WHERE {filter} AND NOT read AND status <> {}",
+            "UPDATE messages SET read = 1
+             WHERE {filter} AND NOT read AND (status <> {} OR held <> 0)",
             Status::Receiving as i64
         );
         self.conn.execute(&sql, [id])?;
@@ -475,7 +599,8 @@ impl Store {
         let (filter, id) = thread_filter(thread);
         let sql = format!(
             "SELECT id, have FROM messages
-             WHERE {filter} AND contact = ?2 AND NOT outgoing AND msg_id = ?3 AND status = ?4"
+             WHERE {filter} AND contact = ?2 AND NOT outgoing AND msg_id = ?3 AND status = ?4
+               AND held = 0"
         );
         let wanted = params![id, from.0, parent, Status::Receiving as i64];
         let waiting: Option<(i64, Vec<u8>)> = self

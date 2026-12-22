@@ -83,9 +83,14 @@ impl Core {
         result.await.map_err(|_| CoreError::Stopped)?
     }
 
-    /// The TCP port contacts connect to.
+    /// The TCP port we listen on for this computer only.
     pub fn port(&self) -> u16 {
         self.network.port()
+    }
+
+    /// The TCP port contacts on the local network connect to, if it is open.
+    pub fn lan_port(&self) -> Option<u16> {
+        self.network.lan_port()
     }
 
     /// Try to reach a contact at this address, for networks where automatic

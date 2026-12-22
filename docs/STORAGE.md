@@ -47,7 +47,9 @@ membership, file names, file contents, the sending queue, and encryption session
   but each names its sender's public key until the app is unlocked. Only contacts
   who were already connected can leave any.
 
-Hiding these too would take whole-database encryption (SQLCipher, phase 7).
+Hiding these too would take whole-database encryption, which Ghostline does not have.
+Turn on the computer's own disk encryption (BitLocker, FileVault, LUKS) or keep the
+folder in an encrypted container. The same helps against the limits of deletion below.
 
 ## Transactions
 
@@ -64,6 +66,9 @@ separately and tied to its file and position. Chunks can arrive in any order, an
 transfer continues after a restart. When all have arrived, the SHA-256 is checked;
 on a mismatch the whole file has to be sent again. Our own attachments are copied
 into the store, so nothing depends on the original file.
+
+Large attachments, and all once a contact uses 500 MiB, are stored only after the user
+agrees (PROTOCOL.md §4).
 
 A chunk that arrives before its announcement is refused and not confirmed, so the
 sender repeats it.

@@ -79,10 +79,6 @@ fn valid(body: &CardBody) -> bool {
 
 /// Non-empty, short, and free of characters that could disguise other text.
 pub fn valid_name(name: &str) -> bool {
-    let deceptive = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200E}' | '\u{200F}')
-            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-    };
+    let deceptive = gl_proto::is_deceptive;
     !name.trim().is_empty() && name.len() <= MAX_NAME_LEN && !name.chars().any(deceptive)
 }

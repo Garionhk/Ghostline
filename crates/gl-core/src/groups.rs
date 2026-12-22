@@ -6,6 +6,8 @@ use gl_store::{
     ContactId, ContactSource, Group, GroupKey, GroupStatus, NewContact, StoreError, Thread,
 };
 
+use tracing::warn;
+
 use crate::{CoreError, Event, engine::is_direct, work::Work};
 
 /// A stored group with its decoded roster.
@@ -362,15 +364,23 @@ impl Work<'_> {
         if let Some(id) = known.map(|c| c.id) {
             return self.update_keys(id, keys, member.bundle.clone());
         }
-        self.store.add_contact(NewContact {
+        let added = self.store.add_contact(NewContact {
             name: member.name.clone(),
             bundle: member.bundle.clone(),
             onion: None,
             verified: false,
             source: ContactSource::Group,
             disappear_secs: None,
-        })?;
-        Ok(())
+        });
+        match added {
+            // The admin invented a member with someone else's key. We never
+            // write to them.
+            Err(StoreError::KeyInUse) => {
+                warn!("ignored a group member with the key of another contact");
+                Ok(())
+            }
+            added => Ok(added.map(drop)?),
+        }
     }
 
     pub(crate) fn leave_group(&mut self, key: GroupKey) -> Result<(), CoreError> {

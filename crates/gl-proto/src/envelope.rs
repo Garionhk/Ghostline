@@ -76,6 +76,14 @@ pub enum Content {
         #[serde(with = "serde_bytes")]
         frame: Vec<u8>,
     },
+    /// The recipient has not agreed to an attachment yet: keep its chunks until
+    /// [`Content::MediaSend`]. This and what follows is understood by peers
+    /// with [`crate::FEATURE_HOLD`].
+    MediaHold(MsgId),
+    /// The recipient wants an attachment that was put on hold.
+    MediaSend(MsgId),
+    /// The recipient does not want an attachment.
+    MediaDecline(MsgId),
 }
 
 /// How an attachment is presented.
@@ -104,6 +112,26 @@ pub struct MediaInfo {
     pub sha256: [u8; 32],
 }
 
+/// Characters that make text look different from what it is, for example by
+/// showing `gpj.exe` as `exe.jpg`.
+pub fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+        )
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A file name without characters that could disguise it.
+pub fn honest_file_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| !is_deceptive(*c)).collect();
+    match name.trim() {
+        "" => "file".into(),
+        _ => name,
+    }
+}
+
 impl MediaInfo {
     /// Number of chunks that make up the file (none if it is empty).
     pub fn chunks(&self) -> u32 {
@@ -120,7 +148,7 @@ impl MediaInfo {
             || name == "."
             || name == ".."
             || name.contains(['/', '\\', ':'])
-            || name.chars().any(char::is_control)
+            || name.chars().any(is_deceptive)
         {
             return Err(CodecError::Invalid("filename"));
         }
@@ -140,7 +168,11 @@ impl Envelope {
 
     /// Decode and validate. Signed contents are NOT verified here.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
-        let envelope: Self = from_bytes(bytes)?;
+        let mut envelope: Self = from_bytes(bytes)?;
+        if let Content::Media(info) = &mut envelope.content {
+            // Not refused: older versions send such names in good faith.
+            info.filename = honest_file_name(&info.filename);
+        }
         envelope.validate()?;
         Ok(envelope)
     }

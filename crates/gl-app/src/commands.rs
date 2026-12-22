@@ -7,7 +7,8 @@ use std::{
 };
 
 use gl_core::{
-    Body, ContactId, Core, CoreError, Engine, GroupKey, KdfParams, MessageKey, StoreError, Thread,
+    Body, ContactId, Core, CoreError, Engine, GroupKey, KdfParams, MIN_PASSPHRASE, MessageKey,
+    StoreError, Thread, passphrase_is_strong,
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, State, Window, ipc::Response};
@@ -25,7 +26,6 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// Largest attachment shown inside the app.
 const MAX_PREVIEW: u64 = 25 * 1024 * 1024;
-const MIN_PASSPHRASE: usize = 8;
 
 /// State shared by all commands.
 pub struct Backend {
@@ -118,11 +118,17 @@ pub async fn boot(app: App<'_>) -> Result<Value> {
     }))
 }
 
-fn check_passphrase(passphrase: &str) -> Result<()> {
+fn check_passphrase(passphrase: &str, name: &str) -> Result<()> {
     if passphrase.chars().count() < MIN_PASSPHRASE {
         return Err(Error::new(
             "short_passphrase",
             "the passphrase is too short",
+        ));
+    }
+    if !passphrase_is_strong(passphrase, name) {
+        return Err(Error::new(
+            "weak_passphrase",
+            "the passphrase is easy to guess",
         ));
     }
     Ok(())
@@ -130,7 +136,7 @@ fn check_passphrase(passphrase: &str) -> Result<()> {
 
 #[tauri::command]
 pub async fn create_identity(app: App<'_>, name: String, passphrase: String) -> Result<()> {
-    check_passphrase(&passphrase)?;
+    check_passphrase(&passphrase, &name)?;
     app.call(move |e| e.create_identity(&name, &passphrase, KdfParams::default()))
         .await
 }
@@ -151,7 +157,8 @@ pub async fn lock(app: App<'_>) -> Result<()> {
 
 #[tauri::command]
 pub async fn change_passphrase(app: App<'_>, old: String, new: String) -> Result<()> {
-    check_passphrase(&new)?;
+    let name = app.call(|e| Ok(e.my_name()?.to_owned())).await?;
+    check_passphrase(&new, &name)?;
     app.call(move |e| e.change_passphrase(&old, &new, KdfParams::default()))
         .await
 }
@@ -249,9 +256,35 @@ async fn ask_save(dialog: FileDialogBuilder<tauri::Wry>) -> Result<Option<PathBu
     rx.await.ok().flatten().map(into_path).transpose()
 }
 
-/// Let the user choose files and send them.
+/// Files about to be sent.
+#[derive(serde::Serialize)]
+pub struct Picked {
+    count: usize,
+    /// Names of those that may contain hidden details we cannot remove.
+    telling: Vec<String>,
+}
+
+/// Look at the files that were dropped or chosen, before sending them.
 #[tauri::command]
-pub async fn attach(app: App<'_>, window: Window, thread: Thread) -> Result<()> {
+pub async fn check_files(app: App<'_>) -> Result<Picked> {
+    let paths = guard(&app.dropped).clone();
+    let look = move || Picked {
+        count: paths.len(),
+        telling: paths
+            .iter()
+            // Sending reports what is wrong with a file.
+            .filter(|path| Engine::may_reveal(path).unwrap_or(false))
+            .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+            .collect(),
+    };
+    tauri::async_runtime::spawn_blocking(look)
+        .await
+        .map_err(|err| Error::new("other", err))
+}
+
+/// Let the user choose files, which `send_files` then sends.
+#[tauri::command]
+pub async fn choose_files(app: App<'_>, window: Window) -> Result<()> {
     let (tx, rx) = oneshot::channel();
     dialog(&window).pick_files(move |paths| {
         let _ = tx.send(paths);
@@ -261,22 +294,25 @@ pub async fn attach(app: App<'_>, window: Window, thread: Thread) -> Result<()> 
         .into_iter()
         .map(into_path)
         .collect::<Result<Vec<_>>>()?;
-    send_files(&app, thread, paths).await
+    app.set_dropped(paths);
+    Ok(())
 }
 
-/// Send the files last dropped onto the window.
+/// Send the files last chosen or dropped onto the window.
 #[tauri::command]
-pub async fn send_dropped(app: App<'_>, thread: Thread) -> Result<()> {
+pub async fn send_files(app: App<'_>, thread: Thread) -> Result<()> {
     let paths = std::mem::take(&mut *guard(&app.dropped));
-    send_files(&app, thread, paths).await
-}
-
-async fn send_files(app: &Backend, thread: Thread, paths: Vec<PathBuf>) -> Result<()> {
     for path in paths {
         app.call(move |e| e.send_file(thread, &path).map(drop))
             .await?;
     }
     Ok(())
+}
+
+/// Receive a large file that waits for the user's consent.
+#[tauri::command]
+pub async fn accept_file(app: App<'_>, key: MessageKey) -> Result<()> {
+    app.call(move |e| e.accept_file(key)).await
 }
 
 /// The content of an attachment, to show it inside the app.
@@ -480,6 +516,11 @@ pub async fn set_network(app: App<'_>, lan: bool, tor: bool, bridges: Vec<String
         e.set_lan(lan)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn renew_onion(app: App<'_>) -> Result<()> {
+    app.call(|e| e.renew_onion()).await
 }
 
 #[tauri::command]

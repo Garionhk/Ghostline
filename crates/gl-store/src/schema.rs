@@ -88,6 +88,11 @@ UPDATE messages SET ttl = max(expires_at - stored_at, 0), expires_at = NULL
 WHERE expires_at IS NOT NULL
   AND (status = 4 OR id IN (SELECT message FROM outbox WHERE message IS NOT NULL));
 ",
+    "
+-- An incoming attachment the user has not agreed to: 1, or 2 if its sender was
+-- told to wait.
+ALTER TABLE messages ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+",
 ];
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {

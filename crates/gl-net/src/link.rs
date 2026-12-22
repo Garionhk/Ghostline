@@ -3,11 +3,16 @@
 //! Every encrypted message is preceded by its length (2 bytes, big-endian).
 //! Inside, packets are preceded by theirs (4 bytes) and may span several
 //! messages. An empty packet keeps the connection alive.
+//!
+//! Directly after the handshake the caller offers to add a quantum-resistant
+//! layer. Versions before 0.1.2 ignore the offer, and we carry on without it.
+//! All of this happens inside the encrypted connection, so only the contact
+//! themselves could prevent it.
 
 use std::{io, time::Duration};
 
-use gl_crypto::{ChannelKey, CryptoError, Handshake, Opener, PeerKeys, Sealer};
-use gl_proto::MAX_PACKET_SIZE;
+use gl_crypto::{ChannelKey, CryptoError, Handshake, KemOffer, Opener, PeerKeys, Sealer};
+use gl_proto::{MAX_PACKET_SIZE, PACKET_KEM_ANSWER, PACKET_KEM_OFFER};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split},
     sync::mpsc,
@@ -49,18 +54,43 @@ pub(crate) struct Writer<S> {
     sealer: Sealer,
 }
 
+/// An established connection.
+pub(crate) struct Connection<S> {
+    pub(crate) reader: Reader<S>,
+    pub(crate) writer: Writer<S>,
+    /// A packet that has already arrived.
+    pub(crate) early: Option<Vec<u8>>,
+}
+
 /// Call a known contact and wait until they have accepted us.
 pub(crate) async fn call<S: Stream>(
     stream: S,
     key: &ChannelKey,
     peer: &PeerKeys,
-) -> Result<(Reader<S>, Writer<S>), LinkError> {
-    let (_, mut reader, writer) = shake(stream, Handshake::call(key, peer)?).await?;
+) -> Result<Connection<S>, LinkError> {
+    let (_, mut reader, mut writer) = shake(stream, Handshake::call(key, peer)?).await?;
+    let offer = KemOffer::new();
+    let packet = [&[PACKET_KEM_OFFER], offer.public()].concat();
+    writer.packet(&packet).await?;
     // Contacts greet with an empty packet; anyone else hangs up.
     if !reader.packet().await?.is_empty() {
         return Err(LinkError::Protocol);
     }
-    Ok((reader, writer))
+    let first = reader.packet().await?;
+    let early = match first.split_first() {
+        Some((&PACKET_KEM_ANSWER, answer)) => {
+            let keys = offer.accept(answer)?;
+            writer.sealer.strengthen(&keys, true);
+            reader.opener.strengthen(&keys, true);
+            None
+        }
+        _ => Some(first),
+    };
+    Ok(Connection {
+        reader,
+        writer,
+        early,
+    })
 }
 
 /// Answer a call. Only contacts get a reply.
@@ -68,14 +98,35 @@ pub(crate) async fn answer<'a, S: Stream>(
     stream: S,
     key: &ChannelKey,
     contacts: impl IntoIterator<Item = &'a PeerKeys>,
-) -> Result<(&'a PeerKeys, Reader<S>, Writer<S>), LinkError> {
-    let (dh_key, reader, mut writer) = shake(stream, Handshake::answer(key)?).await?;
-    let peer = contacts
-        .into_iter()
-        .find(|c| c.bundle().dh_key == dh_key)
-        .ok_or(LinkError::Stranger)?;
+) -> Result<(&'a PeerKeys, Connection<S>), LinkError> {
+    let (dh_key, mut reader, mut writer) = shake(stream, Handshake::answer(key)?).await?;
+    let peer = {
+        let mut same = contacts.into_iter().filter(|c| c.bundle().dh_key == dh_key);
+        match (same.next(), same.next()) {
+            (Some(peer), None) => peer,
+            // If two contacts claim this key, one of them is lying.
+            _ => return Err(LinkError::Stranger),
+        }
+    };
     writer.packet(&[]).await?;
-    Ok((peer, reader, writer))
+    let first = reader.packet().await?;
+    let early = match first.split_first() {
+        Some((&PACKET_KEM_OFFER, offer)) => {
+            let (answer, keys) = KemOffer::answer(offer)?;
+            let packet = [&[PACKET_KEM_ANSWER][..], &answer].concat();
+            writer.packet(&packet).await?;
+            writer.sealer.strengthen(&keys, false);
+            reader.opener.strengthen(&keys, false);
+            None
+        }
+        _ => Some(first),
+    };
+    let connection = Connection {
+        reader,
+        writer,
+        early,
+    };
+    Ok((peer, connection))
 }
 
 async fn shake<S: Stream>(
