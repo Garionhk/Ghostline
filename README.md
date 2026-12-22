@@ -64,6 +64,17 @@ It puts everything into `dist/Ghostline`. That folder runs from anywhere, for ex
 stick, includes the official Tor package, and keeps its data in `data` next to the program. Windows needs the WebView2
 runtime, which is part of Windows 11 and most Windows 10 installations.
 
+Linux needs a 64-bit Intel or AMD processor and WebKitGTK 4.1, which Ubuntu 22.04,
+Linux Mint 21, Debian 12, Fedora 36 and later versions offer:
+
+| System | Command |
+|---|---|
+| Ubuntu, Mint, Debian | `sudo apt install libwebkit2gtk-4.1-0` |
+| Fedora | `sudo dnf install webkit2gtk4.1` |
+| Arch, Manjaro | `sudo pacman -S webkit2gtk-4.1` |
+
+`ghostline-cli` needs none of this.
+
 **Use only one copy of a `data` folder.** See [docs/STORAGE.md](docs/STORAGE.md).
 
 Set `GHOSTLINE_DATA_DIR` or pass `--data-dir` to run several instances with separate
@@ -96,4 +107,13 @@ Tor network.
 
 ## License
 
-PolyForm Noncommercial 1.0.0, see LICENSE. Space Grotesk font: SIL Open Font License (`crates/gl-app/ui/OFL.txt`).
+[PolyForm Noncommercial 1.0.0](LICENSE): you may use, change and share Ghostline for any
+noncommercial purpose. Selling it, or using it commercially, needs permission from the
+author. The source is available, but this is not an "open source" licence.
+
+The Space Grotesk font is under the SIL Open Font License (`crates/gl-app/ui/OFL.txt`).
+Tor and the Rust libraries keep their own licences; the portable version includes them in
+`licences` and `tor/docs`.
+
+Contributions are welcome only with the agreement that the author may license them in any
+way, including commercially. Please open an issue first.

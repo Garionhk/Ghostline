@@ -8,8 +8,8 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 // Official packages of the Tor Project. The checksums are from its signed list,
 // https://dist.torproject.org/torbrowser/<version>/sha256sums-signed-build.txt
@@ -131,6 +131,46 @@ async function addTor() {
 
 if (!flag("--no-tor")) await addTor();
 
+// ---- licences ----
+
+/** Collect the licence texts of the Rust libraries that are part of it. */
+function licences() {
+  const list = spawnSync(
+    "cargo",
+    ["metadata", "--format-version", "1", "--locked", "--filter-platform", mac ? triple : hostTriple()],
+    { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 },
+  );
+  if (list.status !== 0) throw new Error("cargo metadata failed");
+  const { packages, resolve } = JSON.parse(list.stdout);
+  const used = new Set(resolve.nodes.map((node) => node.id));
+  const texts = new Map();
+  const without = [];
+  for (const pkg of packages.filter((p) => p.source && used.has(p.id))) {
+    const dir = dirname(pkg.manifest_path);
+    const files = readdirSync(dir).filter((name) => /^(licen[cs]e|copying|notice|unlicense)/i.test(name) && statSync(join(dir, name)).isFile());
+    const label = `${pkg.name} ${pkg.version} (${pkg.license ?? "see text"})`;
+    if (!files.length) without.push(`${label} ${pkg.repository ?? ""}`);
+    for (const file of files) {
+      const text = readFileSync(join(dir, file), "utf8").replaceAll("\r", "").trim();
+      texts.set(text, [...(texts.get(text) ?? []), label]);
+    }
+  }
+  const rule = "=".repeat(78);
+  const parts = [...texts].map(([text, labels]) => `${rule}\n${[...new Set(labels)].join("\n")}\n${rule}\n\n${text}\n`);
+  const intro = `Ghostline contains the following libraries by other people.\n\nThese came without a separate licence file; their licences are named here:\n${without.join("\n")}\n`;
+  mkdirSync(join(out, "licences"), { recursive: true });
+  writeFileSync(join(out, "licences/libraries.txt"), [intro, ...parts].join("\n"));
+  cpSync(join(root, "LICENSE"), join(out, "licences/Ghostline.txt"));
+  cpSync(join(root, "crates/gl-app/ui/OFL.txt"), join(out, "licences/Space Grotesk font.txt"));
+}
+
+function hostTriple() {
+  const { stdout } = spawnSync("rustc", ["-vV"], { encoding: "utf8" });
+  return stdout.match(/host: (\S+)/)[1];
+}
+
+licences();
+
 // ---- explanation ----
 
 const program = mac ? "Ghostline.app" : `Ghostline${exe}`;
@@ -159,15 +199,21 @@ The first start on a Mac
   linux: [
     `
 Linux needs WebKitGTK 4.1, which most desktops have. If Ghostline does not start:
-      sudo apt install libwebkit2gtk-4.1-0
+      Ubuntu, Mint, Debian:  sudo apt install libwebkit2gtk-4.1-0
+      Fedora:                sudo dnf install webkit2gtk4.1
+      Arch, Manjaro:         sudo pacman -S webkit2gtk-4.1
 `,
     `
 Linux 需要 WebKitGTK 4.1，多數桌面環境已內建。若無法執行：
-      sudo apt install libwebkit2gtk-4.1-0
+      Ubuntu, Mint, Debian:  sudo apt install libwebkit2gtk-4.1-0
+      Fedora:                sudo dnf install webkit2gtk4.1
+      Arch, Manjaro:         sudo pacman -S webkit2gtk-4.1
 `,
     `
 Linux 需要 WebKitGTK 4.1，大多数桌面环境已自带。如果无法运行：
-      sudo apt install libwebkit2gtk-4.1-0
+      Ubuntu, Mint, Debian:  sudo apt install libwebkit2gtk-4.1-0
+      Fedora:                sudo dnf install webkit2gtk4.1
+      Arch, Manjaro:         sudo pacman -S webkit2gtk-4.1
 `,
   ],
 }[process.platform];
@@ -181,6 +227,8 @@ Everything is in this folder:
   data   your identity, contacts, messages and settings, encrypted with your
          passphrase. Created at the first start.
   tor    used to reach contacts over the internet.
+
+Free for noncommercial use; selling it is not allowed. See the folder "licences".
 
 To take Ghostline with you, copy or move this whole folder, for example to a
 USB stick.
@@ -203,6 +251,8 @@ Ghostline（免安裝版）
   data   您的身分、聯絡人、訊息與設定，以您的通行密語加密。首次執行時建立。
   tor    用於透過網際網路聯絡對方。
 
+可免費用於非商業用途，不得販售。詳見「licences」資料夾。
+
 若要隨身攜帶，請將整個資料夾移至隨身碟等位置。
 
 重要事項
@@ -221,6 +271,8 @@ Ghostline（便携版）
 所有内容都在此文件夹中：
   data   您的身份、联系人、消息和设置，以您的口令加密。首次运行时创建。
   tor    用于通过互联网联系对方。
+
+可免费用于非商业用途，不得出售。详见“licences”文件夹。
 
 若要随身携带，请将整个文件夹移动到 U 盘等位置。
 
