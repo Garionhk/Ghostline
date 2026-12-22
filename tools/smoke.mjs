@@ -24,7 +24,10 @@ const app = spawn(program, { env, stdio: "inherit" });
 let ended = null;
 app.on("exit", (code, signal) => (ended = code ?? signal));
 app.on("error", (error) => (ended = error));
-await sleep(20_000);
+const started = Date.now();
+while (!existsSync(join(data, "ghostline.sqlite3")) && ended === null && Date.now() - started < 90_000) await sleep(200);
+console.log(`waited ${Math.round((Date.now() - started) / 100) / 10} s for the data folder`);
+await sleep(10_000);
 
 const shoot = {
   linux: ["import", ["-window", "root", picture]],
@@ -34,6 +37,10 @@ const shoot = {
 spawnSync(...shoot, { env, stdio: "inherit" });
 
 if (ended !== null) throw new Error(`Ghostline ended by itself: ${ended}`);
+if (!existsSync(join(data, "ghostline.sqlite3")) && process.platform === "linux") {
+  const args = ["gdb", "-p", String(app.pid), "-batch", "-ex", "thread apply all bt 25"];
+  spawnSync("sudo", args, { stdio: "inherit" });
+}
 if (!existsSync(join(data, "ghostline.sqlite3"))) throw new Error("no data folder next to the program");
 app.kill();
 await sleep(3000);

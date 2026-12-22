@@ -4,6 +4,10 @@ name: Portable
 
 on:
   workflow_dispatch:
+    inputs:
+      systems:
+        description: Systems to build for, as a list
+        default: '["macos-apple-silicon", "macos-intel", "linux"]'
 
 permissions:
   contents: read
@@ -14,12 +18,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: macos-apple-silicon, os: macos-latest }
-          - { name: macos-intel, os: macos-15-intel }
-          # An older system, so that the result runs on more of them.
-          - { name: linux, os: ubuntu-22.04 }
-    runs-on: ${{ matrix.os }}
+        name: ${{ fromJSON(inputs.systems) }}
+    # Linux uses an older system, so that the result runs on more of them.
+    runs-on: >-
+      ${{ fromJSON('{
+        "macos-apple-silicon": "macos-latest",
+        "macos-intel": "macos-15-intel",
+        "linux": "ubuntu-22.04"
+      }')[matrix.name] }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +38,7 @@ jobs:
           key: portable
       - name: Install Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev xvfb imagemagick
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev xvfb imagemagick gdb
       - run: node tools/portable.mjs
       - name: Start the app and take a picture
         run: node tools/smoke.mjs
