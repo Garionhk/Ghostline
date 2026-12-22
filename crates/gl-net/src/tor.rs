@@ -37,6 +37,16 @@ const RESTART_MAX: Duration = Duration::from_secs(300);
 const MAX_VISITORS: usize = 300;
 const CONTROL_FILE: &str = "control";
 const COOKIE_FILE: &str = "control_auth_cookie";
+/// Name of this system in a folder made for several, see `tools/combine.mjs`.
+const SYSTEM: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "macos-apple-silicon"
+} else if cfg!(target_os = "macos") {
+    "macos-intel"
+} else {
+    "linux"
+};
 
 /// The programs needed for Tor and where they keep their state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +62,11 @@ pub struct TorProgram {
 impl TorProgram {
     /// Look for tor in a folder `tor` in `program_dir`, on the `PATH` and in Tor
     /// Browser.
+    ///
+    /// A folder made for several systems has one in `tor` for each of them.
     pub fn find(program_dir: &Path, data_dir: PathBuf) -> Option<Self> {
-        let mut places = vec![program_dir.join("tor")];
+        let bundled = program_dir.join("tor");
+        let mut places = vec![bundled.join(SYSTEM), bundled];
         places.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         if cfg!(windows) {
             for base in ["USERPROFILE", "LOCALAPPDATA"] {
@@ -647,6 +660,31 @@ mod tests {
     fn config(transports: Option<&str>, bridges: &[&str]) -> Result<String, Failure> {
         let bridges: Vec<_> = bridges.iter().map(|b| (*b).to_owned()).collect();
         configuration(&program(transports), &bridges)
+    }
+
+    #[test]
+    fn the_tor_of_this_system_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |folder: &str| {
+            let folder = dir.path().join("tor").join(folder);
+            fs::create_dir_all(folder.join("pluggable_transports")).unwrap();
+            fs::write(folder.join(super::program("tor")), "").unwrap();
+            let helper = folder
+                .join("pluggable_transports")
+                .join(super::program("lyrebird"));
+            fs::write(&helper, "").unwrap();
+            (folder.join(super::program("tor")), Some(helper))
+        };
+        let find = || {
+            let found = TorProgram::find(dir.path(), "data".into()).unwrap();
+            (found.tor, found.transports)
+        };
+        let only = place("");
+        assert_eq!(find(), only);
+        place("another-system");
+        assert_eq!(find(), only);
+        let ours = place(SYSTEM);
+        assert_eq!(find(), ours);
     }
 
     #[test]

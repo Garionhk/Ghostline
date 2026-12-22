@@ -1,4 +1,5 @@
-# Makes the portable folder for macOS and Linux, starts it and tries it out.
+# Makes the portable folder for each system, starts it and tries it out. Then puts
+# them into one folder for a USB stick and tries that on every system.
 # Run it by hand: Actions > Portable > Run workflow.
 name: Portable
 
@@ -7,7 +8,7 @@ on:
     inputs:
       systems:
         description: Systems to build for, as a list
-        default: '["macos-apple-silicon", "macos-intel", "linux"]'
+        default: '["windows", "macos-apple-silicon", "macos-intel", "linux"]'
 
 permissions:
   contents: read
@@ -22,6 +23,7 @@ jobs:
     # Linux uses an older system, so that the result runs on more of them.
     runs-on: >-
       ${{ fromJSON('{
+        "windows": "windows-latest",
         "macos-apple-silicon": "macos-latest",
         "macos-intel": "macos-15-intel",
         "linux": "ubuntu-22.04"
@@ -45,13 +47,19 @@ jobs:
       - name: Message over the real Tor network
         shell: bash
         run: |
-          GHOSTLINE_TOR="$PWD/dist/Ghostline/tor/tor" cargo test -p gl-cli --locked -- --ignored --nocapture
+          tor=dist/Ghostline/tor/tor
+          if [ "$RUNNER_OS" = Windows ]; then tor="$(cygpath -m "$PWD/$tor.exe")"; else tor="$PWD/$tor"; fi
+          GHOSTLINE_TOR="$tor" cargo test -p gl-cli --locked -- --ignored --nocapture
       - name: Pack
         shell: bash
         run: |
           cd dist
           # tar keeps the files executable, which plain zip files may not.
-          tar czf ../Ghostline-${{ matrix.name }}.tar.gz Ghostline
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip -bso0 ../Ghostline-${{ matrix.name }}.zip Ghostline
+          else
+            tar czf ../Ghostline-${{ matrix.name }}.tar.gz Ghostline
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: Ghostline-${{ matrix.name }}
@@ -62,6 +70,145 @@ jobs:
         if: always()
         with:
           name: picture-${{ matrix.name }}
+          path: smoke.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  combine:
+    name: one folder for all systems
+    needs: portable
+    if: ${{ !cancelled() && needs.portable.result == 'success' && contains(inputs.systems, 'windows') && contains(inputs.systems, 'macos-apple-silicon') && contains(inputs.systems, 'macos-intel') && contains(inputs.systems, 'linux') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Ghostline-*
+          path: packages
+          merge-multiple: true
+      - run: node tools/combine.mjs packages
+      # A zip file opens on every system without other programs.
+      - run: cd dist/all && zip -qr -9 ../../Ghostline-all.zip Ghostline
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostline-all
+          path: Ghostline-all.zip
+          compression-level: 0
+          retention-days: 30
+
+  # Windows makes the data, the other systems have to be able to use it.
+  stick-windows:
+    name: stick on windows
+    needs: combine
+    if: ${{ !cancelled() && needs.combine.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Ghostline-{all,windows}
+          merge-multiple: true
+      - name: Make an exFAT volume
+        shell: pwsh
+        run: |
+          @"
+          create vdisk file="$env:RUNNER_TEMP\stick.vhdx" maximum=600 type=expandable
+          select vdisk file="$env:RUNNER_TEMP\stick.vhdx"
+          attach vdisk
+          create partition primary
+          format fs=exfat quick label=STICK
+          assign letter=S
+          "@ | Set-Content stick.txt
+          diskpart /s stick.txt
+          if ((Get-Volume S).FileSystem -ne "exFAT") { throw "not exFAT" }
+      - run: |
+          7z x -bso0 -oS:/ Ghostline-all.zip
+          7z x -bso0 -oone Ghostline-windows.zip
+      - run: node tools/smoke.mjs S:/Ghostline
+      - run: node tools/stick-test.mjs S:/Ghostline one/Ghostline/ghostline-cli.exe card.txt
+      - run: cp -r S:/Ghostline/data stick-data && cp card.txt stick-data/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stick-data
+          path: stick-data
+          include-hidden-files: true
+          retention-days: 1
+
+  stick:
+    name: stick on ${{ matrix.name }}
+    needs: stick-windows
+    if: ${{ !cancelled() && needs.stick-windows.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-apple-silicon, os: macos-latest }
+          - { name: macos-intel, os: macos-15-intel }
+          - { name: linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Ghostline-{all,${{ matrix.name }}}
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: stick-data
+          path: stick-data
+      - name: Make an exFAT volume (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          hdiutil create -size 600m -fs ExFAT -volname STICK stick.dmg
+          hdiutil attach stick.dmg
+          mount | grep '/Volumes/STICK (exfat'
+          echo "STICK=/Volumes/STICK" >> "$GITHUB_ENV"
+      - name: Make an exFAT volume (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y exfatprogs libwebkit2gtk-4.1-0 xvfb imagemagick
+          sudo modprobe exfat || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe exfat; }
+          truncate -s 600M stick.img && mkfs.exfat stick.img
+          mkdir stick
+          # The options desktops use.
+          sudo mount -o "loop,nodev,nosuid,uid=$(id -u),gid=$(id -g)" stick.img stick
+          mount | grep 'type exfat'
+          echo "STICK=$PWD/stick" >> "$GITHUB_ENV"
+      - run: |
+          unzip -q Ghostline-all.zip -d "$STICK"
+          mkdir one && tar xzf Ghostline-${{ matrix.name }}.tar.gz -C one
+      - name: Check the application for both kinds of Mac
+        if: runner.os == 'macOS'
+        run: |
+          mkdir copy && unzip -q Ghostline-all.zip -d copy
+          lipo -info copy/Ghostline/Ghostline.app/Contents/MacOS/ghostline
+          for arch in arm64 x86_64; do codesign --verify --strict --arch $arch -v copy/Ghostline/Ghostline.app; done
+      - run: node tools/smoke.mjs "$STICK/Ghostline"
+      - name: Use the data made on Windows
+        run: |
+          mv stick-data/card.txt .
+          cp -R stick-data "$STICK/Ghostline/data"
+          node tools/stick-test.mjs "$STICK/Ghostline" one/Ghostline/ghostline-cli card.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: picture-stick-${{ matrix.name }}
           path: smoke.png
           if-no-files-found: ignore
           retention-days: 7

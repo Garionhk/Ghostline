@@ -9,6 +9,43 @@ Ghostline is a clean-slate Rust rewrite of the earlier Python "Umbellar" app.
 It keeps the features but uses its own protocol and storage formats, and it does
 not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 
+## How Ghostline connects you
+
+**There is no Ghostline server.** Most messengers send your messages through a company's
+computers. Ghostline connects your computer directly to your friend's through the Tor
+network. There is no account, phone number or email.
+
+**1. You exchange contact cards.**
+Your card holds your private Ghostline address and the keys that prove it's you. You and
+your friend add each other's cards, and strangers can't connect to you.
+
+**2. Ghostline connects through Tor.**
+Tor passes your encrypted traffic through several computers run by volunteers around the
+world. You and your friend don't see each other's internet address (IP), and the
+volunteers can't read your messages.
+
+**3. You talk.**
+Messages and files are locked on your computer and can only be unlocked on your friend's.
+
+`You → Tor network → Your friend`
+
+**What if my friend is offline?**
+Your message waits, encrypted, on your own computer. It is sent when you are both online
+with Ghostline open and unlocked.
+
+**What about the same home or office?**
+You can turn on "Local network" in Settings. Ghostline can then connect directly, which is
+faster. Your messages are still encrypted, but devices on that network may notice that you
+use Ghostline, and your friend's computer can see your local address.
+
+**What can others see?**
+Your internet provider can usually see that you use Tor, but not who you talk to or what
+you say.
+
+**Do I need to set anything up?**
+No router settings are needed. If Tor is blocked where you are, you can add a Tor "bridge"
+in Settings.
+
 ## Status
 
 | Phase | Scope | Status |
@@ -74,6 +111,30 @@ Linux Mint 21, Debian 12, Fedora 36 and later versions offer:
 | Arch, Manjaro | `sudo pacman -S webkit2gtk-4.1` |
 
 `ghostline-cli` needs none of this.
+
+### One USB stick for Windows, Mac and Linux
+
+`Ghostline-all.zip` has the programs for all systems in one folder. They share the same
+`data` folder, so your identity, contacts and messages go with you.
+
+| Computer | Start |
+|---|---|
+| Windows | `Ghostline.exe` |
+| Mac, Apple or Intel | `Ghostline.app` |
+| Linux | `Ghostline-linux` |
+
+1. Format the stick as **exFAT**, which all three can use. This erases everything on it.
+   On FAT32, Linux usually refuses to start programs.
+2. Unpack the zip file onto the stick.
+3. Use it on one computer at a time, and close Ghostline before removing the stick.
+
+A Mac may block Ghostline at first, because it has no Apple certificate; `README.txt` in
+the folder says what to do. On Linux, if a double click does nothing, open a terminal in
+the folder and run `./Ghostline-linux`.
+
+To make this folder yourself, put the four packages (`Ghostline-windows.zip`,
+`Ghostline-macos-apple-silicon.tar.gz`, `Ghostline-macos-intel.tar.gz` and
+`Ghostline-linux.tar.gz`) into `dist` and run `node tools/combine.mjs`.
 
 **Use only one copy of a `data` folder.** See [docs/STORAGE.md](docs/STORAGE.md).
 

@@ -1,5 +1,7 @@
 // Starts the portable version, checks that it comes up, and takes a picture of
 // the screen as smoke.png. Used by the build machines.
+//
+//   node tools/smoke.mjs [folder]
 
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
@@ -7,13 +9,14 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const root = resolve(import.meta.dirname, "..");
-const folder = join(root, "dist", "Ghostline");
+const folder = resolve(process.argv[2] ?? join(root, "dist", "Ghostline"));
 const data = join(folder, "data");
 const picture = join(root, "smoke.png");
 if (existsSync(data)) throw new Error("there is data already; not touching it");
 
 const env = { ...process.env, RUST_LOG: "info" };
-let program = join(folder, "Ghostline");
+let program = join(folder, process.platform === "win32" ? "Ghostline.exe" : "Ghostline");
+if (process.platform === "linux" && !existsSync(program)) program = join(folder, "Ghostline-linux");
 if (process.platform === "darwin") program = join(folder, "Ghostline.app/Contents/MacOS/ghostline");
 if (process.platform === "linux") {
   env.DISPLAY = ":77";
