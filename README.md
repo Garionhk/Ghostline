@@ -18,8 +18,8 @@ not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 | 2 | `gl-store` (encrypted SQLite storage, attachments, wipe) + [`docs/STORAGE.md`](docs/STORAGE.md) | ✅ |
 | 3 | LAN transport + core pipeline + `ghostline-cli` | ✅ |
 | 4 | Tor transport | ✅ |
-| 5 | Desktop UI, portable | ✅ on Windows |
-| 6 | Portable builds for Windows / macOS / Linux | ⏳ in progress |
+| 5 | Desktop UI, portable | ✅ |
+| 6 | Portable builds for Windows / macOS / Linux | ✅ |
 
 ## Layout
 

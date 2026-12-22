@@ -25,10 +25,7 @@ let ended = null;
 app.on("exit", (code, signal) => (ended = code ?? signal));
 app.on("error", (error) => (ended = error));
 const started = Date.now();
-if (process.platform === "linux") {
-  await sleep(6000);
-  spawnSync("sudo", ["gdb", "-p", String(app.pid), "-batch", "-ex", "bt 30"], { stdio: "inherit" });
-}
+// Without a desktop, GTK waits 25 seconds for a session manager.
 while (!existsSync(join(data, "ghostline.sqlite3")) && ended === null && Date.now() - started < 90_000) await sleep(200);
 console.log(`waited ${Math.round((Date.now() - started) / 100) / 10} s for the data folder`);
 await sleep(10_000);
