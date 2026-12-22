@@ -57,7 +57,10 @@ node tools/ui-test.mjs        # drives the real desktop app (Windows, needs Node
 node tools/portable.mjs
 ```
 
-puts everything into `dist/Ghostline`. That folder runs from anywhere, for example a USB
+On a Mac, `sh tools/build-mac.sh` does this for both kinds of Mac and gets what is
+needed first.
+
+It puts everything into `dist/Ghostline`. That folder runs from anywhere, for example a USB
 stick, includes the official Tor package, and keeps its data in `data` next to the program. Windows needs the WebView2
 runtime, which is part of Windows 11 and most Windows 10 installations.
 

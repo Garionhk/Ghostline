@@ -1,9 +1,10 @@
 // Puts together the portable version: one folder that runs from anywhere.
 //
-//   node tools/portable.mjs [--no-tor]
+//   node tools/portable.mjs [--no-tor] [--intel | --apple-silicon]
 //
-// It is made for the system this runs on. An existing dist/Ghostline is updated
-// and its "data" folder is left alone.
+// It is made for the system this runs on. A Mac can make the version for either
+// kind of Mac. An existing dist/Ghostline is updated and its "data" folder is
+// left alone.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -21,9 +22,13 @@ const TOR = {
 };
 
 const root = resolve(import.meta.dirname, "..");
-const out = join(root, "dist", "Ghostline");
 const windows = process.platform === "win32";
 const mac = process.platform === "darwin";
+const flag = (name) => process.argv.includes(name);
+const other = flag("--intel") ? "x64" : flag("--apple-silicon") ? "arm64" : null;
+if (other && !mac) throw new Error("versions for other processors can only be made on a Mac");
+const arch = other ?? process.arch;
+const out = join(root, "dist", ...(other ? [other === "x64" ? "mac-intel" : "mac-apple-silicon"] : []), "Ghostline");
 const exe = windows ? ".exe" : "";
 
 function run(program, args, cwd = root) {
@@ -36,8 +41,15 @@ function run(program, args, cwd = root) {
 
 // ---- Ghostline ----
 
-run("cargo", ["build", "--release", "--locked", "-p", "gl-app", "-p", "gl-cli"]);
-const built = join(root, "target/release");
+const triple = { x64: "x86_64-apple-darwin", arm64: "aarch64-apple-darwin" }[arch];
+const target = mac ? ["--target", triple] : [];
+if (mac) {
+  run("rustup", ["target", "add", triple]);
+  // The oldest macOS it should run on, also for the parts written in C.
+  process.env.MACOSX_DEPLOYMENT_TARGET = "11.0";
+}
+run("cargo", ["build", "--release", "--locked", "-p", "gl-app", "-p", "gl-cli", ...target]);
+const built = join(root, "target", mac ? triple : "", "release");
 mkdirSync(out, { recursive: true });
 cpSync(join(built, `ghostline-cli${exe}`), join(out, `ghostline-cli${exe}`));
 if (mac) {
@@ -84,7 +96,7 @@ ${plist.join("\n")}
 // ---- Tor ----
 
 async function addTor() {
-  const wanted = TOR[`${process.platform}-${process.arch}`];
+  const wanted = TOR[`${process.platform}-${arch}`];
   if (!wanted) {
     console.warn("there is no Tor package for this system; only the local network will work");
     return;
@@ -117,7 +129,7 @@ async function addTor() {
   cpSync(join(unpacked, "docs"), join(out, "tor/docs"), { recursive: true, filter: (path) => !/conjure/.test(path) });
 }
 
-if (!process.argv.includes("--no-tor")) await addTor();
+if (!flag("--no-tor")) await addTor();
 
 // ---- explanation ----
 
