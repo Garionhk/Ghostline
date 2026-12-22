@@ -8,7 +8,7 @@ use std::{
 
 use gl_core::{
     Body, ContactId, Core, CoreError, Engine, GroupKey, KdfParams, MIN_PASSPHRASE, MessageKey,
-    StoreError, Thread, passphrase_is_strong,
+    Proxy, StoreError, Thread, passphrase_is_strong,
 };
 use serde_json::{Value, json};
 use tauri::{AppHandle, State, Window, ipc::Response};
@@ -498,6 +498,8 @@ pub async fn settings(app: App<'_>) -> Result<Value> {
             "tor": settings.tor,
             "lan": settings.lan,
             "bridges": settings.bridges,
+            "proxy": settings.proxy,
+            "webPorts": settings.web_ports_only,
             "prefs": prefs,
         }))
     })
@@ -516,6 +518,12 @@ pub async fn set_network(app: App<'_>, lan: bool, tor: bool, bridges: Vec<String
         e.set_lan(lan)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn set_restrictions(app: App<'_>, proxy: Option<Proxy>, web_ports: bool) -> Result<()> {
+    app.call(move |e| e.set_restrictions(proxy, web_ports))
+        .await
 }
 
 #[tauri::command]

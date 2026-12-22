@@ -16,6 +16,7 @@ use std::{
 
 use gl_crypto::{OnionAuth, OnionKey};
 use gl_proto::ONION_PORT;
+use gl_proto::{Proxy, ProxyKind};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{
@@ -125,11 +126,24 @@ pub enum TorStatus {
     Failed(String),
 }
 
+/// How to reach the Tor network where a plain connection does not work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Access {
+    /// Bridges, if it is blocked.
+    pub bridges: Vec<String>,
+    /// Proxy that everything has to go through. There is no way around it: if
+    /// it does not work, neither does Tor.
+    pub proxy: Option<Proxy>,
+    /// Use only relays on the ports of websites. Bridges are always used as
+    /// they were given.
+    pub web_ports_only: bool,
+}
+
 /// What the rest of the network wants from Tor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Wish {
-    /// Run, using these bridges if any.
-    pub(crate) bridges: Option<Vec<String>>,
+    /// Run, reaching the network this way.
+    pub(crate) access: Option<Access>,
     /// Publish this onion service, if there is someone who may find it.
     pub(crate) onion: Option<OnionKey>,
     /// Public keys of those who may. Nobody else learns whether it is running.
@@ -173,7 +187,7 @@ pub(crate) async fn supervise(
     let mut delay = RESTART_MIN;
     loop {
         let wanted = wish.borrow_and_update().clone();
-        let Some(bridges) = wanted.bridges else {
+        let Some(access) = wanted.access else {
             if wanted.erase && program.data_dir.exists() {
                 // Tor may need a moment to let go of its files.
                 for _ in 0..20 {
@@ -190,7 +204,7 @@ pub(crate) async fn supervise(
             continue;
         };
         state.send_replace(State::new(TorStatus::Starting(0)));
-        match run(&program, &bridges, listener, &mut wish, &state).await {
+        match run(&program, &access, listener, &mut wish, &state).await {
             Ok(()) if wish.has_changed().is_err() => return,
             Ok(()) => delay = RESTART_MIN,
             Err(err) => {
@@ -212,12 +226,12 @@ pub(crate) async fn supervise(
 /// Run tor once. Returns `Ok` when it was stopped because the wish changed.
 async fn run(
     program: &TorProgram,
-    bridges: &[String],
+    access: &Access,
     listener: u16,
     wish: &mut watch::Receiver<Wish>,
     state: &watch::Sender<State>,
 ) -> Result<(), Failure> {
-    let config = configuration(program, bridges)?;
+    let config = configuration(program, access)?;
     let dir = usable_dir(&program.data_dir);
     let program = &TorProgram {
         data_dir: dir.path.clone(),
@@ -233,7 +247,7 @@ async fn run(
             Ok(status) => format!("stopped unexpectedly ({status}): {}", last_words(&log)),
             Err(err) => err.to_string(),
         }),
-        result = operate(program, bridges, listener, wish, state) => {
+        result = operate(program, access, listener, wish, state) => {
             result.map_err(|err| format!("{err}: {}", last_words(&log)))
         }
     };
@@ -307,7 +321,8 @@ fn prepare_dir(dir: &Path) -> io::Result<()> {
 
 /// Tor runs inside its data folder and gets only relative paths: on Windows it
 /// cannot handle absolute ones with, for example, Chinese characters.
-fn configuration(program: &TorProgram, bridges: &[String]) -> Result<String, Failure> {
+fn configuration(program: &TorProgram, access: &Access) -> Result<String, Failure> {
+    let bridges = &access.bridges;
     let mut lines = vec![
         "DataDirectory .".to_owned(),
         "SocksPort auto".into(),
@@ -318,8 +333,13 @@ fn configuration(program: &TorProgram, bridges: &[String]) -> Result<String, Fai
         "Log notice stdout".into(),
         "AvoidDiskWrites 1".into(),
     ];
+    if let Some(proxy) = &access.proxy {
+        lines.extend(proxy_lines(proxy)?);
+    }
     if !bridges.is_empty() {
         lines.push("UseBridges 1".into());
+    } else if access.web_ports_only {
+        lines.push("ReachableAddresses *:80,*:443".into());
     }
     let mut transports = Vec::new();
     for bridge in bridges {
@@ -352,6 +372,42 @@ fn configuration(program: &TorProgram, bridges: &[String]) -> Result<String, Fai
         ));
     }
     Ok(lines.join("\n") + "\n")
+}
+
+fn proxy_lines(proxy: &Proxy) -> Result<Vec<String>, Failure> {
+    if !proxy.is_valid() {
+        // Connecting without it could endanger the user.
+        return Err("the proxy is not usable".into());
+    }
+    let Proxy { host, port, .. } = proxy;
+    let address = match host.contains(':') {
+        true => format!("[{host}]:{port}"),
+        false => format!("{host}:{port}"),
+    };
+    let named = !proxy.user.is_empty();
+    let mut lines = Vec::new();
+    match proxy.kind {
+        ProxyKind::Socks5 => {
+            lines.push(format!("Socks5Proxy {address}"));
+            if named {
+                lines.push(format!("Socks5ProxyUsername {}", quoted(&proxy.user)));
+                lines.push(format!("Socks5ProxyPassword {}", quoted(&proxy.password)));
+            }
+        }
+        ProxyKind::Http => {
+            lines.push(format!("HTTPSProxy {address}"));
+            if named {
+                let both = format!("{}:{}", proxy.user, proxy.password);
+                lines.push(format!("HTTPSProxyAuthenticator {}", quoted(&both)));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// A value in tor's configuration that may contain anything but line breaks.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 type Log = Arc<Mutex<VecDeque<String>>>;
@@ -429,7 +485,7 @@ fn expose_transports(_: &mut Command, path: &Path, data_dir: &Path) -> io::Resul
 /// Drive a running tor until the wish changes in a way that needs a restart.
 async fn operate(
     program: &TorProgram,
-    bridges: &[String],
+    access: &Access,
     listener: u16,
     wish: &mut watch::Receiver<Wish>,
     state: &watch::Sender<State>,
@@ -445,7 +501,7 @@ async fn operate(
     let mut seconds = 0u32;
     loop {
         let wanted = wish.borrow_and_update().clone();
-        if wanted.bridges.as_deref() != Some(bridges) {
+        if wanted.access.as_ref() != Some(access) {
             return Ok(());
         }
         if wanted.keys != keys {
@@ -658,8 +714,49 @@ mod tests {
     }
 
     fn config(transports: Option<&str>, bridges: &[&str]) -> Result<String, Failure> {
-        let bridges: Vec<_> = bridges.iter().map(|b| (*b).to_owned()).collect();
-        configuration(&program(transports), &bridges)
+        let access = Access {
+            bridges: bridges.iter().map(|b| (*b).to_owned()).collect(),
+            ..Access::default()
+        };
+        configuration(&program(transports), &access)
+    }
+
+    #[test]
+    fn proxies_and_ports_are_configured() {
+        let mut access = Access {
+            proxy: Some(Proxy {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                user: String::new(),
+                password: String::new(),
+            }),
+            ..Access::default()
+        };
+        let config = |access: &Access| configuration(&program(None), access);
+        let text = config(&access).unwrap();
+        assert!(text.contains("\nSocks5Proxy 127.0.0.1:1080\n"));
+        assert!(!text.contains("Username") && !text.contains("Reachable"));
+
+        access.web_ports_only = true;
+        let proxy = access.proxy.as_mut().unwrap();
+        proxy.host = "::1".into();
+        proxy.user = "ann".into();
+        proxy.password = r#"a"b\c #d"#.into();
+        let text = config(&access).unwrap();
+        assert!(text.contains("\nSocks5Proxy [::1]:1080\nSocks5ProxyUsername \"ann\"\n"));
+        assert!(text.contains("\nSocks5ProxyPassword \"a\\\"b\\\\c #d\"\n"));
+        assert!(text.contains("\nReachableAddresses *:80,*:443\n"));
+
+        access.proxy.as_mut().unwrap().kind = ProxyKind::Http;
+        access.bridges = vec!["1.2.3.4:9001 ABCD".into()];
+        let text = config(&access).unwrap();
+        assert!(text.contains("\nHTTPSProxy [::1]:1080\nHTTPSProxyAuthenticator \"ann:a"));
+        assert!(!text.contains("Reachable"));
+
+        // Never connect without the proxy instead.
+        access.proxy.as_mut().unwrap().port = 0;
+        assert!(config(&access).is_err());
     }
 
     #[test]

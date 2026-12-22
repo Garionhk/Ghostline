@@ -271,6 +271,11 @@ dialog details { display: grid; }
 dialog summary { cursor: pointer; font-size: 13px; }
 dialog details > .field { margin: 8px 0; }
 dialog details > .field > span { color: var(--muted); font-size: 12.5px; }
+.proxy { display: grid; grid-template-columns: 1fr 1fr; align-items: end; gap: 10px; margin-top: 8px; }
+.proxy[hidden] { display: none; }
+.proxy > .field, .proxy input { min-width: 0; }
+.restricted > .hint { margin: 8px 0; }
+.restricted > .btn { margin-top: 8px; }
 .path { overflow-wrap: anywhere; user-select: text; }
 .qr { display: block; width: 100%; max-width: 270px; aspect-ratio: 1; margin: auto; background: #fff; border-radius: 12px; }
 .qr path { fill: #000; }

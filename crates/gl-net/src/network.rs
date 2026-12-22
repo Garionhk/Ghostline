@@ -24,7 +24,7 @@ use tracing::{debug, warn};
 use crate::{
     discovery::{Discovery, Sighting},
     link::{self, Connection, LinkError, Stream},
-    tor::{self, State, TorProgram, TorStatus, Wish},
+    tor::{self, Access, State, TorProgram, TorStatus, Wish},
 };
 
 /// Generous, because Tor can take seconds for each step.
@@ -90,8 +90,8 @@ pub struct NetContact {
 pub struct NetTor {
     /// Our own onion service.
     pub onion: OnionKey,
-    /// Bridges to reach the Tor network through, if it is blocked.
-    pub bridges: Vec<String>,
+    /// How to reach the Tor network.
+    pub access: Access,
 }
 
 /// What happened on the network.
@@ -108,7 +108,7 @@ pub enum NetEvent {
 }
 
 enum Command {
-    Identity(Option<NetIdentity>),
+    Identity(Option<Arc<NetIdentity>>),
     Send(Fingerprint, Vec<u8>),
     Address(Fingerprint, SocketAddr),
     CallNow(Fingerprint),
@@ -192,7 +192,9 @@ impl Network {
     /// stay open, but no new ones are made, and the local network neither sees
     /// us nor finds an open port.
     pub fn set_identity(&self, identity: Option<NetIdentity>) {
-        let _ = self.commands.send(Command::Identity(identity));
+        let _ = self
+            .commands
+            .send(Command::Identity(identity.map(Arc::new)));
     }
 
     /// Send to a connected contact. Silently dropped if they are not.
@@ -411,7 +413,7 @@ impl Manager {
     async fn command(&mut self, command: Command) {
         match command {
             Command::Identity(identity) => {
-                self.identity = identity.map(Arc::new);
+                self.identity = identity;
                 self.wish_for_tor().await;
                 if let Some(identity) = self.identity.clone() {
                     let known: Vec<_> = identity
@@ -564,7 +566,7 @@ impl Manager {
                     onion: tor.as_ref().map(|tor| tor.onion.clone()),
                     visitors,
                     keys,
-                    bridges: tor.map(|tor| tor.bridges),
+                    access: tor.map(|tor| tor.access),
                     erase: false,
                 },
             };

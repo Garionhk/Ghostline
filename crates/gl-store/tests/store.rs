@@ -524,10 +524,22 @@ fn settings_survive_restarts() {
         tor: false,
         bridges: vec!["1.2.3.4:5".into()],
         lan: false,
+        proxy: Some(gl_proto::Proxy {
+            kind: gl_proto::ProxyKind::Http,
+            host: "proxy.example".into(),
+            port: 8080,
+            user: "ann".into(),
+            password: "a secret for the proxy".into(),
+        }),
+        web_ports_only: true,
     };
     store.save_settings(&settings).unwrap();
     drop(store);
     assert_eq!(setup.open().settings().unwrap(), settings);
+    let file = std::fs::read(setup.dir.path().join(gl_store::DB_FILE_NAME)).unwrap();
+    for text in ["proxy.example", "a secret for the proxy"] {
+        assert!(!file.windows(text.len()).any(|w| w == text.as_bytes()));
+    }
 }
 
 // ---- attachments ----

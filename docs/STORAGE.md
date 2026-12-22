@@ -33,7 +33,8 @@ that Windows moved to its page file can contain parts of messages.
 ## What someone with the disk can see
 
 Encrypted: message text, names, addresses, identity keys, group names and
-membership, file names, file contents, the sending queue, and encryption sessions.
+membership, file names, file contents, the sending queue, encryption sessions, and the
+network settings with bridges and the password of a proxy.
 
 **Visible** without the passphrase:
 

@@ -12,4 +12,4 @@ mod network;
 mod tor;
 
 pub use network::{NetConfig, NetContact, NetEvent, NetIdentity, NetTor, Network};
-pub use tor::{TorProgram, TorStatus, valid_bridge};
+pub use tor::{Access, TorProgram, TorStatus, valid_bridge};

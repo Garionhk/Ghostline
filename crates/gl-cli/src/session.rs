@@ -4,8 +4,8 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use gl_core::{
     Body, Contact, ContactId, ContactSource, Core, CoreError, Engine, Event, Group, GroupKey,
-    GroupStatus, Hold, KdfParams, MIN_PASSPHRASE, Message, MessageKey, Status, Thread, TorStatus,
-    passphrase_is_strong,
+    GroupStatus, Hold, KdfParams, MIN_PASSPHRASE, Message, MessageKey, Proxy, ProxyKind, Status,
+    Thread, TorStatus, passphrase_is_strong,
 };
 use tokio::sync::mpsc;
 
@@ -44,6 +44,10 @@ Type a message and press Enter to send it to the open conversation.
   /tor [on|off]              show or change whether Tor is used
   /bridge <line>             reach Tor through this bridge as well
   /bridge off                use no bridges
+  /proxy <socks5|http> <host> <port> [<user> <password>]
+                             reach Tor only through this proxy
+  /proxy off                 use no proxy
+  /webports [on|off]         use only Tor relays on ports 80 and 443
 
   /lock, /unlock             forget the keys, enter the passphrase again
   /passphrase                change the passphrase
@@ -297,6 +301,12 @@ impl Session {
                         let status = self.core.call(|e| Ok(e.tor_status().clone())).await?;
                         println!("{}", tor_text(&status));
                         println!("{} bridges", settings.bridges.len());
+                        if let Some(proxy) = settings.proxy {
+                            println!("{proxy:?}");
+                        }
+                        if settings.web_ports_only {
+                            println!("ports 80 and 443 only");
+                        }
                     }
                 }
             }
@@ -309,6 +319,31 @@ impl Session {
                 }
                 self.core
                     .call(move |e| e.set_tor(settings.tor, settings.bridges))
+                    .await?;
+            }
+            "proxy" => {
+                let settings = self.core.call(|e| e.settings()).await?;
+                let proxy = match rest {
+                    "off" => None,
+                    text => Some(parse_proxy(text).ok_or(CoreError::Invalid("proxy"))?),
+                };
+                self.core
+                    .call(move |e| e.set_restrictions(proxy, settings.web_ports_only))
+                    .await?;
+            }
+            "webports" => {
+                let settings = self.core.call(|e| e.settings()).await?;
+                let on = match first {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        let state = if settings.web_ports_only { "on" } else { "off" };
+                        println!("Web ports only: {state}");
+                        return Ok(true);
+                    }
+                };
+                self.core
+                    .call(move |e| e.set_restrictions(settings.proxy, on))
                     .await?;
             }
             "lock" => {
@@ -565,6 +600,25 @@ fn tor_text(status: &TorStatus) -> String {
         TorStatus::Ready => "Tor is connected".into(),
         TorStatus::Failed(err) => format!("Tor failed and will be tried again: {}", clean(err)),
     }
+}
+
+/// `<socks5|http> <host> <port> [<user> <password>]`
+fn parse_proxy(text: &str) -> Option<Proxy> {
+    let (kind, rest) = split(text);
+    let (host, rest) = split(rest);
+    let (port, rest) = split(rest);
+    let (user, password) = split(rest);
+    Some(Proxy {
+        kind: match kind {
+            "socks5" => ProxyKind::Socks5,
+            "http" => ProxyKind::Http,
+            _ => return None,
+        },
+        host: host.to_owned(),
+        port: port.parse().ok()?,
+        user: user.to_owned(),
+        password: password.to_owned(),
+    })
 }
 
 fn split(text: &str) -> (&str, &str) {

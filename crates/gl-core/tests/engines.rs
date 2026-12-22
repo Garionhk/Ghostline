@@ -509,8 +509,30 @@ fn onion_addresses_are_kept_up_to_date() {
     w.settle();
     assert_eq!(known(&mut w), Some(address));
     let network = w.at(1).take_network_change().unwrap().unwrap();
-    assert_eq!(network.tor.unwrap().bridges, ["obfs4 1.2.3.4:5 AB cert=x"]);
+    assert_eq!(
+        network.tor.unwrap().access.bridges,
+        ["obfs4 1.2.3.4:5 AB cert=x"]
+    );
     assert!(w.at(1).set_tor(true, vec!["a\nb".into()]).is_err());
+
+    let mut proxy = Proxy {
+        kind: ProxyKind::Socks5,
+        host: " 127.0.0.1 ".into(),
+        port: 1080,
+        user: String::new(),
+        password: String::new(),
+    };
+    w.at(1).set_restrictions(Some(proxy.clone()), true).unwrap();
+    // Other changes keep it.
+    w.at(1).set_tor(true, vec![]).unwrap();
+    let access = w.at(1).take_network_change().unwrap().unwrap();
+    let access = access.tor.unwrap().access;
+    assert_eq!(access.proxy.unwrap().host, "127.0.0.1");
+    assert!(access.web_ports_only);
+    proxy.port = 0;
+    assert!(w.at(1).set_restrictions(Some(proxy), true).is_err());
+    let settings = w.at(1).settings().unwrap();
+    assert_eq!(settings.proxy.unwrap().port, 1080);
 }
 
 #[test]

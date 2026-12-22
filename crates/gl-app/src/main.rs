@@ -70,6 +70,7 @@ fn main() {
             commands::settings,
             commands::set_keep,
             commands::set_network,
+            commands::set_restrictions,
             commands::renew_onion,
             commands::set_prefs,
         ])

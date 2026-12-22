@@ -313,6 +313,31 @@ export async function settings(app) {
     lan.onchange = tor.onchange = () => attempt(network);
     const apply = button(t("settings.apply"), () => attempt(async () => (await network(), toast(t("saved")))), "small");
 
+    const proxy = now.proxy ?? { kind: "", host: "", port: "", user: "", password: "" };
+    const kinds = [["", t("settings.proxy_none")], ["socks5", "SOCKS5"], ["http", "HTTP"]];
+    const kind = select(kinds, proxy.kind, () => (address.hidden = !kind.value));
+    const text = (value, extra = {}) => h("input", { type: "text", value, spellcheck: false, autocomplete: "off", ...extra });
+    const host = text(proxy.host, { placeholder: "127.0.0.1" });
+    const port = text(proxy.port, { inputMode: "numeric", placeholder: "1080" });
+    const user = text(proxy.user);
+    const password = text(proxy.password, { type: "password" });
+    const address = h(
+      "div",
+      { class: "proxy", hidden: !proxy.kind },
+      field(t("settings.proxy_host"), host),
+      field(t("settings.proxy_port"), port),
+      field(t("settings.proxy_user"), user),
+      field(t("settings.proxy_password"), password),
+    );
+    const [webPorts, webPortsRow] = toggle(t("settings.web_ports"), t("settings.web_ports_hint"), now.webPorts);
+    const restrict = async () => {
+      // Anything that is no port becomes 0, which is refused.
+      const number = /^\d{1,5}$/.test(port.value.trim()) && Number(port.value) < 65536 ? Number(port.value) : 0;
+      const chosen = { kind: kind.value, host: host.value, port: number, user: user.value, password: password.value };
+      await api("set_restrictions", { proxy: kind.value ? chosen : null, webPorts: webPorts.checked });
+      toast(t("saved"));
+    };
+
     return [
       field(t("settings.language"), select(Object.entries(LOCALES), locale, language)),
       field(t("settings.auto_lock"), select(lockOptions, app.prefs.autoLockMinutes, (m) => app.savePrefs({ autoLockMinutes: Number(m) }))),
@@ -325,6 +350,16 @@ export async function settings(app) {
         await attempt(async () => (await api("renew_onion"), toast(t("settings.renewed"))));
       }),
       h("details", { open: now.bridges.length > 0 }, h("summary", {}, t("settings.bridges")), field(t("settings.bridges_hint"), bridges), apply),
+      h(
+        "details",
+        { class: "restricted", open: Boolean(now.proxy) || now.webPorts },
+        h("summary", {}, t("settings.restricted")),
+        field(t("settings.proxy"), kind),
+        address,
+        h("p", { class: "hint" }, t("settings.proxy_hint")),
+        webPortsRow,
+        button(t("settings.apply"), () => attempt(restrict), "small"),
+      ),
       h("hr"),
       button(t("settings.passphrase"), () => changePassphrase(app.info.minPassphrase)),
       h("p", { class: "hint path" }, `${t("settings.data")}: ${app.info.dataDir}`),

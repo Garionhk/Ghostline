@@ -1,5 +1,6 @@
 //! Preferences and bookkeeping that belong to the identity.
 
+use gl_proto::Proxy;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,10 @@ pub struct Settings {
     /// Find and connect to contacts on the local network. Off unless chosen,
     /// because contacts there learn our IP address.
     pub lan: bool,
+    /// Proxy to reach the Tor network through.
+    pub proxy: Option<Proxy>,
+    /// Use only Tor relays on the ports of websites.
+    pub web_ports_only: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +35,31 @@ impl Default for Settings {
             tor: true,
             bridges: Vec::new(),
             lan: false,
+            proxy: None,
+            web_ports_only: false,
+        }
+    }
+}
+
+/// Layout before proxies.
+#[derive(Serialize, Deserialize)]
+struct SettingsV3 {
+    keep_secs: Option<u64>,
+    prekey_rotated_at: u64,
+    tor: bool,
+    bridges: Vec<String>,
+    lan: bool,
+}
+
+impl From<SettingsV3> for Settings {
+    fn from(old: SettingsV3) -> Self {
+        Self {
+            keep_secs: old.keep_secs,
+            prekey_rotated_at: old.prekey_rotated_at,
+            tor: old.tor,
+            bridges: old.bridges,
+            lan: old.lan,
+            ..Self::default()
         }
     }
 }
@@ -84,7 +114,8 @@ impl Store {
         };
         let sealed = sealed.map_err(damaged)?;
         self.unseal("settings", &sealed)
-            .or_else(|_| Ok(self.unseal::<SettingsV2>("settings", &sealed)?.into()))
+            .or_else(|_| Ok(self.unseal::<SettingsV3>("settings", &sealed)?.into()))
+            .or_else(|_: StoreError| Ok(self.unseal::<SettingsV2>("settings", &sealed)?.into()))
             .or_else(|_: StoreError| Ok(self.unseal::<SettingsV1>("settings", &sealed)?.into()))
     }
 
@@ -131,6 +162,22 @@ mod tests {
             .unwrap();
         let settings = store.settings().unwrap();
         assert_eq!((settings.tor, settings.lan), (false, false));
+        assert_eq!(settings.bridges, ["1.2.3.4:5"]);
+        let old = SettingsV3 {
+            keep_secs: Some(9),
+            prekey_rotated_at: 1_800_000_000,
+            tor: false,
+            bridges: vec!["1.2.3.4:5".into()],
+            lan: true,
+        };
+        let sealed = store.seal("settings", &old).unwrap();
+        store
+            .conn
+            .execute("UPDATE settings SET data = ?1", [sealed])
+            .unwrap();
+        let settings = store.settings().unwrap();
+        assert_eq!((settings.keep_secs, settings.tor), (Some(9), false));
+        assert!(settings.lan && settings.proxy.is_none() && !settings.web_ports_only);
         assert_eq!(settings.bridges, ["1.2.3.4:5"]);
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);

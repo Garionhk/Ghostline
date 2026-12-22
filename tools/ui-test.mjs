@@ -411,6 +411,27 @@ async function test() {
   await app.type("dialog details textarea", "obfs4 not\u0007valid");
   await app.click("dialog button", "Apply");
   await app.see("#toast", "bridges is not valid");
+  await app.click("dialog summary", "Restricted network");
+  const choose = (value) =>
+    app.eval(`(() => { const s = document.querySelector("dialog .restricted select"); s.value = "${value}"; s.dispatchEvent(new Event("change")); })()`);
+  await choose("socks5");
+  await app.type("dialog .proxy .field:nth-child(1) input", "127.0.0.1");
+  await app.type("dialog .proxy .field:nth-child(2) input", "99999");
+  await app.click("dialog .restricted button", "Apply");
+  await app.see("#toast", "proxy is not valid");
+  await app.eval(`document.querySelector("dialog .proxy .field:nth-child(2) input").value = ""`);
+  await app.type("dialog .proxy .field:nth-child(2) input", "1080");
+  await app.click("dialog .restricted input[type=checkbox]");
+  await app.shot("12-restricted");
+  await app.click("dialog .restricted button", "Apply");
+  await app.see("#toast", "Saved");
+  const restrictions = () => app.eval(`window.__TAURI__.core.invoke("settings").then((s) => JSON.stringify([s.proxy, s.webPorts]))`);
+  same(await restrictions(), '[{"host":"127.0.0.1","kind":"socks5","password":"","port":1080,"user":""},true]', "the proxy that was saved");
+  await choose("");
+  await app.click("dialog .restricted input[type=checkbox]");
+  await app.click("dialog .restricted button", "Apply");
+  for (let i = 0; i < 20 && (await restrictions()) !== "[null,false]"; i++) await sleep(100);
+  same(await restrictions(), "[null,false]", "the proxy after turning it off");
   await app.press("Escape");
 
   step("a new address");

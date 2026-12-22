@@ -23,7 +23,7 @@ pub use passphrase::{MIN_PASSPHRASE, passphrase_is_strong};
 // What a UI needs to work with the core.
 pub use gl_crypto::{CryptoError, KdfParams};
 pub use gl_net::{NetConfig, NetEvent, TorProgram, TorStatus};
-pub use gl_proto::{MediaInfo, MediaKind};
+pub use gl_proto::{MediaInfo, MediaKind, Proxy, ProxyKind};
 pub use gl_store::{
     Body, Contact, ContactId, ContactSource, Group, GroupKey, GroupStatus, Hold, Message,
     MessageKey, Settings, Status, Store, StoreError, Thread,

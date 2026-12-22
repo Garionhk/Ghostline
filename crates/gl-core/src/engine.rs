@@ -14,10 +14,10 @@ use std::{
 use gl_crypto::{
     Card, Fingerprint, Identity, KdfParams, UnlockKey, create_keystore, random, unlock_keystore,
 };
-use gl_net::{NetContact, NetEvent, NetIdentity, NetTor, TorStatus, valid_bridge};
+use gl_net::{Access, NetContact, NetEvent, NetIdentity, NetTor, TorStatus, valid_bridge};
 use gl_proto::{
     Content, Envelope, FEATURE_HOLD, Frame, MAX_ATTACHMENT_SIZE, MediaInfo, MediaKind, Packet,
-    honest_file_name,
+    Proxy, honest_file_name,
 };
 use gl_store::{
     Body, Contact, ContactId, ContactSource, Group, GroupKey, Message, MessageKey, NewContact,
@@ -206,7 +206,11 @@ impl Engine {
                 lan: settings.lan,
                 tor: onion.map(|onion| NetTor {
                     onion,
-                    bridges: settings.bridges,
+                    access: Access {
+                        bridges: settings.bridges,
+                        proxy: settings.proxy,
+                        web_ports_only: settings.web_ports_only,
+                    },
                 }),
             })
         }))
@@ -447,6 +451,28 @@ impl Engine {
         for peer in self.online.clone() {
             self.show_card(peer)?;
         }
+        Ok(())
+    }
+
+    /// Choose how Tor gets out of a restricted network: through a proxy, by the
+    /// ports of websites only, or both. Local connections are not affected.
+    pub fn set_restrictions(
+        &mut self,
+        proxy: Option<Proxy>,
+        web_ports_only: bool,
+    ) -> Result<(), CoreError> {
+        let proxy = proxy.map(|mut proxy| {
+            proxy.host = proxy.host.trim().to_owned();
+            proxy
+        });
+        if proxy.as_ref().is_some_and(|proxy| !proxy.is_valid()) {
+            return Err(CoreError::Invalid("proxy"));
+        }
+        let mut settings = self.store.settings()?;
+        settings.proxy = proxy;
+        settings.web_ports_only = web_ports_only;
+        self.store.save_settings(&settings)?;
+        self.network_changed = true;
         Ok(())
     }
 

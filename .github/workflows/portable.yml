@@ -20,11 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         name: ${{ fromJSON(inputs.systems) }}
-    # Linux uses an older system, so that the result runs on more of them.
+    # Linux uses an older system, so that the result runs on more of them. Macs
+    # with Apple processors are often all taken, so only the test at the end,
+    # "stick", needs one.
     runs-on: >-
       ${{ fromJSON('{
         "windows": "windows-latest",
-        "macos-apple-silicon": "macos-latest",
+        "macos-apple-silicon": "macos-15-intel",
         "macos-intel": "macos-15-intel",
         "linux": "ubuntu-22.04"
       }')[matrix.name] }}
@@ -42,9 +44,18 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev xvfb imagemagick
       - run: node tools/portable.mjs
+        if: matrix.name != 'macos-apple-silicon'
+      - name: Make the version for the other kind of Mac
+        if: matrix.name == 'macos-apple-silicon'
+        run: |
+          node tools/portable.mjs --apple-silicon
+          mv dist/mac-apple-silicon/Ghostline dist/Ghostline
+          lipo -archs dist/Ghostline/Ghostline.app/Contents/MacOS/ghostline | grep -x arm64
       - name: Start the app and take a picture
+        if: matrix.name != 'macos-apple-silicon'
         run: node tools/smoke.mjs
       - name: Message over the real Tor network
+        if: matrix.name != 'macos-apple-silicon'
         shell: bash
         run: |
           tor=dist/Ghostline/tor/tor

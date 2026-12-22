@@ -44,7 +44,8 @@ you say.
 
 **Do I need to set anything up?**
 No router settings are needed. If Tor is blocked where you are, you can add a Tor "bridge"
-in Settings.
+in Settings. If your network requires a proxy or allows only web traffic, see "Restricted
+network" there.
 
 ## Status
 
@@ -148,6 +149,16 @@ for a folder named `tor` next to itself, then on the `PATH` and in Tor Browser, 
 takes `--tor <program>`. For disguised bridges, `lyrebird` must be in the same folder
 or in `pluggable_transports` below it. The Tor Expert Bundle from
 <https://www.torproject.org/download/tor/> contains both.
+
+Some networks need more, under "Restricted network" in the settings:
+
+- **Proxy:** SOCKS5 or HTTP, with a password if needed. This also works with proxy apps
+  on the same computer. If the proxy fails, Ghostline stays offline rather than
+  connecting without it. Windows sign-in (NTLM, Kerberos) is not supported, and proxies
+  that inspect encrypted traffic do not work.
+- **Web ports only:** uses only ports 80 and 443. It does not hide that you use Tor.
+
+`node tools/proxy-test.mjs <ghostline-cli> <tor>` tests both over the real Tor network.
 
 `GHOSTLINE_TOR=<path of tor> cargo test -p gl-cli -- --ignored` tests over the real
 Tor network.

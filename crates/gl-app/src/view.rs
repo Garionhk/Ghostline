@@ -43,6 +43,7 @@ impl From<CoreError> for Error {
             CoreError::Invalid("name") => "bad_name",
             CoreError::Invalid("text") => "bad_text",
             CoreError::Invalid("bridge") => "bad_bridge",
+            CoreError::Invalid("proxy") => "bad_proxy",
             _ => "other",
         };
         Self::new(code, err)

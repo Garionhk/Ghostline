@@ -9,6 +9,7 @@
 mod codec;
 mod envelope;
 mod frame;
+mod proxy;
 mod signed;
 
 pub use codec::{CodecError, from_bytes, to_bytes};
@@ -18,6 +19,7 @@ pub use envelope::{
 pub use frame::{
     FEATURE_HOLD, Frame, Initial, PACKET_KEM_ANSWER, PACKET_KEM_OFFER, Packet, RatchetHeader,
 };
+pub use proxy::{Proxy, ProxyKind};
 pub use signed::{CardBody, KeyBundle, RosterBody, RosterMember, Signed};
 
 /// Wire protocol version, the first byte of every frame.

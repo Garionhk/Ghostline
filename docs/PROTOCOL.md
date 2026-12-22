@@ -256,6 +256,12 @@ separate circuits and relays cannot tell that they belong to one user.
 Bridges with a disguise (obfs4 and others) need `lyrebird`. If it is missing, Tor
 stays off; Ghostline never falls back to an undisguised connection.
 
+A proxy (SOCKS5 or HTTP `CONNECT`) can be set for networks that require one. Tor then
+makes all its connections through it, also those to bridges. If the proxy fails, Tor
+stays offline; there is no direct attempt. The proxy sees that Tor is used, not with
+whom or for what. "Web ports only" limits Tor to relays on ports 80 and 443; bridges are
+always used as given. Neither affects connections on the local network.
+
 The onion service admits only contacts (Tor's *client authorization*). The key pair for
 each is derived from the static DH of both IKs, so nothing has to be exchanged. Anyone
 else cannot even decrypt the service's descriptor, and so cannot tell whether it is
