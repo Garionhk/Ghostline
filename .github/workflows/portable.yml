@@ -1,0 +1,67 @@
+# Makes the portable folder for every system, starts it and tries it out.
+# Run it by hand: Actions > Portable > Run workflow.
+name: Portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest }
+          - { name: macos-apple-silicon, os: macos-latest }
+          - { name: macos-intel, os: macos-15-intel }
+          # An older system, so that the result runs on more of them.
+          - { name: linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portable
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev xvfb imagemagick
+      - run: node tools/portable.mjs
+      - name: Start the app and take a picture
+        run: node tools/smoke.mjs
+      - name: Message over the real Tor network
+        shell: bash
+        run: |
+          tor=dist/Ghostline/tor/tor
+          [ -f "$tor.exe" ] && tor="$tor.exe"
+          GHOSTLINE_TOR="$PWD/$tor" cargo test -p gl-cli --locked -- --ignored --nocapture
+      - name: Pack
+        shell: bash
+        run: |
+          cd dist
+          # tar keeps the files executable, which plain zip files may not.
+          if [ "$RUNNER_OS" = Windows ]; then 7z a -bso0 ../Ghostline-${{ matrix.name }}.zip Ghostline
+          else tar czf ../Ghostline-${{ matrix.name }}.tar.gz Ghostline; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ghostline-${{ matrix.name }}
+          path: Ghostline-${{ matrix.name }}.*
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: picture-${{ matrix.name }}
+          path: smoke.png
+          if-no-files-found: ignore
+          retention-days: 7

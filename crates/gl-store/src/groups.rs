@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Store, StoreError, Thread, messages::damaged};
 
 /// Local number of a group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct GroupKey(pub(crate) i64);
 
 /// Our relationship to a group.

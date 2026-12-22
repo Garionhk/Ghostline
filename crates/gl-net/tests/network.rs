@@ -46,6 +46,7 @@ impl Node {
             me: self.id.keys(),
             contacts: contacts.iter().map(|c| c.contact()).collect(),
             tor: None,
+            lan: true,
         }));
     }
 

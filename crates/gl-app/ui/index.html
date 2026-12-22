@@ -5,18 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Ghostline</title>
     <link rel="stylesheet" href="styles.css" />
-    <script src="main.js" defer></script>
+    <script type="module" src="js/main.js"></script>
   </head>
   <body>
-    <main class="shell">
-      <div class="mark" aria-hidden="true"></div>
-      <h1>Ghostline</h1>
-      <p class="tagline">Serverless, end-to-end encrypted messaging.</p>
-      <dl class="facts">
-        <dt>Version</dt><dd id="version">…</dd>
-        <dt>Data folder</dt><dd id="data-dir">…</dd>
-      </dl>
-      <p class="note">Phase 0 shell. Messaging arrives in later phases.</p>
-    </main>
+    <div id="titlebar" data-tauri-drag-region></div>
+    <div id="gate" hidden></div>
+    <div id="main" hidden>
+      <nav id="sidebar"></nav>
+      <main id="chat"></main>
+    </div>
+    <div id="drop" hidden></div>
+    <div id="toast" role="status"></div>
   </body>
 </html>

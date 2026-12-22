@@ -66,6 +66,7 @@ impl Store {
         // the ratchet also depends on.
         conn.execute_batch(
             "PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = TRUNCATE;
              PRAGMA synchronous = EXTRA;
              PRAGMA secure_delete = ON;
              PRAGMA temp_store = MEMORY;
@@ -73,7 +74,7 @@ impl Store {
              BEGIN EXCLUSIVE; COMMIT;",
         )?;
         schema::migrate(&mut conn)?;
-        restrict(&dir.join(DB_FILE_NAME), 0o600)?;
+        restrict(&dir.join(DB_FILE_NAME), 0o600);
         let store = Self {
             files: FileStore::new(dir.join(ATTACHMENTS_DIR)),
             conn,
@@ -335,16 +336,17 @@ pub(crate) fn random_name() -> String {
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    restrict(dir, 0o700)
+    restrict(dir, 0o700);
+    Ok(())
 }
 
-/// Keep other users out. On Windows the user profile already does.
-#[cfg_attr(not(unix), allow(unused_variables, clippy::unnecessary_wraps))]
-fn restrict(path: &Path, mode: u32) -> io::Result<()> {
+/// Keep other users out where the file system can. The formats usual on USB
+/// sticks have no owners, so failing is normal; the content is encrypted anyway.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn restrict(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
-    Ok(())
 }

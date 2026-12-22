@@ -17,11 +17,13 @@ use crate::{
 const TOMBSTONE_SECS: i64 = 30 * 24 * 3600;
 
 /// Local number of a message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct MessageKey(pub(crate) i64);
 
 /// A conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Thread {
     /// One to one.
     Contact(ContactId),

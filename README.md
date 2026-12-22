@@ -18,8 +18,8 @@ not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 | 2 | `gl-store` (encrypted SQLite storage, attachments, wipe) + [`docs/STORAGE.md`](docs/STORAGE.md) | ✅ |
 | 3 | LAN transport + core pipeline + `ghostline-cli` | ✅ |
 | 4 | Tor transport | ✅ |
-| 5 | Desktop UI | ⏳ next |
-| 6 | Packaging for Windows / macOS / Linux | |
+| 5 | Desktop UI, portable | ✅ on Windows |
+| 6 | Portable builds for Windows / macOS / Linux | ⏳ in progress |
 
 ## Layout
 
@@ -32,7 +32,7 @@ crates/
   gl-core     UI-agnostic engine: sending, receiving, groups, locking
   gl-cli      ghostline-cli, a headless peer for testing
   gl-app      ghostline, the Tauri 2 desktop app (UI in crates/gl-app/ui)
-assets/       fonts, i18n catalogs
+tools/        interface test, portable packaging
 ```
 
 ## Build
@@ -45,10 +45,23 @@ sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
 ```
 
 ```
-cargo test                    # core crates (gl-app is not a default member)
-cargo run -p gl-cli           # Ghostline in the terminal
 cargo run -p gl-app           # desktop app
+cargo run -p gl-cli           # Ghostline in the terminal
+cargo test --workspace
+node tools/ui-test.mjs        # drives the real desktop app (Windows, needs Node.js)
 ```
+
+## Portable version
+
+```
+node tools/portable.mjs
+```
+
+puts everything into `dist/Ghostline`. That folder runs from anywhere, for example a USB
+stick, includes the official Tor package, and keeps its data in `data` next to the program. Windows needs the WebView2
+runtime, which is part of Windows 11 and most Windows 10 installations.
+
+**Use only one copy of a `data` folder.** See [docs/STORAGE.md](docs/STORAGE.md).
 
 Set `GHOSTLINE_DATA_DIR` or pass `--data-dir` to run several instances with separate
 data folders.
@@ -66,19 +79,18 @@ Tor network.
 
 ## Try it on two computers
 
-1. Build with `cargo build --release -p gl-cli` and copy
-   `target/release/ghostline-cli` (`.exe` on Windows) to both computers.
-   For use over the internet, put the `tor` folder next to it.
-2. Start it on both. Choose a name and a passphrase. If the
-   firewall asks, allow access on private networks.
-3. On each, run `/card` and send the text to the other computer. There, run
-   `/add <text>`.
-4. Both show "is online": within seconds on the same network, within a minute or two
-   over Tor. `/open 1`, then type.
+1. Make the portable version and copy `dist/Ghostline` to both computers, before starting
+   it for the first time.
+2. Start `Ghostline` on both, choose a name and a passphrase. If the firewall asks, allow
+   private networks.
+3. Click your name at the bottom left, copy the card and send it to the other computer.
+   There, press **+** and paste it. Do this in both directions.
+4. Both are shown as online: within seconds on the same network, within a minute or two
+   over Tor.
 
-If they do not find each other on the same network, one side can run `/connect 1 <ip>:<port>` with the
-address of the other computer and the port it printed at the start.
+`ghostline-cli` does the same in a terminal; `/help` lists its commands, and
+`/connect 1 <ip>:<port>` helps on networks where automatic discovery does not work.
 
 ## License
 
-PolyForm Noncommercial 1.0.0, see LICENSE. Space Grotesk font: SIL Open Font License (`assets/fonts/OFL.txt`).
+PolyForm Noncommercial 1.0.0, see LICENSE. Space Grotesk font: SIL Open Font License (`crates/gl-app/ui/OFL.txt`).

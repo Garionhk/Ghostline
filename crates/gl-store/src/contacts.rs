@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Store, StoreError, messages::damaged, store::unseal};
 
 /// Local number of a contact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ContactId(pub(crate) i64);
 
 /// How we came to know a contact.

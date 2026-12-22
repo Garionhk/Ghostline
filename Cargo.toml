@@ -30,17 +30,20 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 data-encoding = "2"
-directories = "6"
 ed25519-dalek = "3"
 getrandom = "0.4"
 hex-literal = "1"
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 mdns-sd = "0.23"
 mime_guess = { version = "2", default-features = false }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 proptest = "1"
+qrcode = { version = "0.14", default-features = false }
+rfd = { version = "0.18", default-features = false }
 rpassword = "7"
+rqrr = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde-big-array = "0.5"
@@ -57,6 +60,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 tauri-build = { version = "2", features = [] }
 x25519-dalek = "3"
 zeroize = { version = "1", features = ["derive"] }

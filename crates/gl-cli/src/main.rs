@@ -13,7 +13,7 @@ usage: ghostline-cli [options]
        ghostline-cli info
 
 options:
-  --data-dir <folder>  keep data here instead of the usual place
+  --data-dir <folder>  keep data here instead of next to the program
   --port <number>      listen on this TCP port (default: any free one)
   --tor <program>      use this tor program (default: look for one)
   --no-tor             run without Tor
@@ -63,14 +63,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, String> {
     }
     let data_dir = match data_dir {
         Some(dir) => dir,
-        None => paths::resolve_data_dir().map_err(|err| err.to_string())?,
+        None => paths::data_dir().map_err(|err| err.to_string())?,
     };
     if use_tor {
         let tor_dir = data_dir.join("tor");
         net.tor = match tor {
             Some(tor) if tor.is_file() => Some(TorProgram::at(tor, tor_dir)),
             Some(tor) => return Err(format!("there is no program at {}", tor.display())),
-            None => TorProgram::find(tor_dir),
+            None => {
+                let program_dir = paths::program_dir().map_err(|err| err.to_string())?;
+                TorProgram::find(&program_dir, tor_dir)
+            }
         };
     }
     Ok(Action::Run(Options { data_dir, net }))

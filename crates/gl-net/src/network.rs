@@ -62,6 +62,8 @@ pub struct NetIdentity {
     pub contacts: Vec<NetContact>,
     /// Set to use Tor.
     pub tor: Option<NetTor>,
+    /// Advertise on the local network and accept connections from it.
+    pub lan: bool,
 }
 
 /// Someone we talk to directly.
@@ -100,7 +102,10 @@ enum Command {
     Send(Fingerprint, Vec<u8>),
     Address(Fingerprint, SocketAddr),
     CallNow(Fingerprint),
-    EraseTor(oneshot::Sender<()>),
+    StopTor {
+        erase: bool,
+        done: oneshot::Sender<()>,
+    },
 }
 
 /// Handle to the running network. Dropping it closes everything.
@@ -154,7 +159,7 @@ impl Network {
             tor_missing: missing,
             wish,
             tor: State::new(TorStatus::Off),
-            erasing: Vec::new(),
+            stopping: Vec::new(),
         };
         tokio::spawn(manager.run(listener, command_rx, internal_rx, tor_rx));
         Ok(Self { commands, port })
@@ -186,12 +191,12 @@ impl Network {
         let _ = self.commands.send(Command::CallNow(contact));
     }
 
-    /// Stop Tor and destroy its data. It can be used again after the next
-    /// [`Network::set_identity`].
-    pub async fn erase_tor(&self) {
-        let (done, erased) = oneshot::channel();
-        if self.commands.send(Command::EraseTor(done)).is_ok() {
-            let _ = erased.await;
+    /// Stop Tor and wait until it has ended. With `erase` its data is destroyed
+    /// as well. It starts again with the next [`Network::set_identity`].
+    pub async fn stop_tor(&self, erase: bool) {
+        let (done, stopped) = oneshot::channel();
+        if self.commands.send(Command::StopTor { erase, done }).is_ok() {
+            let _ = stopped.await;
         }
     }
 }
@@ -270,8 +275,8 @@ struct Manager {
     tor_missing: bool,
     wish: watch::Sender<Wish>,
     tor: State,
-    /// Waiting for tor's data to be destroyed.
-    erasing: Vec<oneshot::Sender<()>>,
+    /// Waiting for tor to end.
+    stopping: Vec<oneshot::Sender<()>>,
 }
 
 impl Manager {
@@ -350,14 +355,14 @@ impl Manager {
                     route.try_now();
                 }
             }
-            Command::EraseTor(done) => {
+            Command::StopTor { erase, done } => {
                 if self.tor_missing {
                     let _ = done.send(());
                     return;
                 }
-                self.erasing.push(done);
+                self.stopping.push(done);
                 self.wish.send_replace(Wish {
-                    erase: true,
+                    erase,
                     ..Wish::default()
                 });
             }
@@ -466,7 +471,7 @@ impl Manager {
 
     async fn tor_changed(&mut self, state: State) {
         if state.status == TorStatus::Off {
-            for done in self.erasing.drain(..) {
+            for done in self.stopping.drain(..) {
                 let _ = done.send(());
             }
         }
@@ -496,6 +501,9 @@ impl Manager {
         let internal = self.internal.clone();
         // Callers through Tor arrive from our own tor process.
         let direct = identity.tor.is_none() || !from.ip().is_loopback();
+        if !identity.lan && !from.ip().is_loopback() {
+            return;
+        }
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
             let contacts = identity.contacts.iter().map(|c| &c.keys);
@@ -525,7 +533,10 @@ impl Manager {
             let mut addresses = Vec::new();
             if !links.iter().any(|link| link.direct) {
                 let route = self.routes.get(&peer);
-                let known = route.map(|r| r.fixed.iter().chain(&r.found).copied());
+                let known = route.map(|r| {
+                    let found = r.found.iter().filter(|_| identity.lan);
+                    r.fixed.iter().chain(found).copied()
+                });
                 addresses.extend(known.into_iter().flatten());
             }
             if addresses.is_empty() && onion.is_none() {
@@ -575,6 +586,7 @@ impl Manager {
         let tag = self
             .identity
             .as_ref()
+            .filter(|me| me.lan)
             .map(|me| DiscoveryKey::new(&me.me).tag(unix_time()));
         if let Err(err) = discovery.advertise(tag, self.port) {
             warn!("could not advertise on the LAN: {err}");

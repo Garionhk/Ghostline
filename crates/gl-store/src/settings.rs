@@ -17,6 +17,8 @@ pub struct Settings {
     pub tor: bool,
     /// Bridges to reach the Tor network through.
     pub bridges: Vec<String>,
+    /// Find and connect to contacts on the local network.
+    pub lan: bool,
 }
 
 impl Default for Settings {
@@ -26,6 +28,28 @@ impl Default for Settings {
             prekey_rotated_at: 0,
             tor: true,
             bridges: Vec::new(),
+            lan: true,
+        }
+    }
+}
+
+/// Layout before the local network could be turned off.
+#[derive(Serialize, Deserialize)]
+struct SettingsV2 {
+    keep_secs: Option<u64>,
+    prekey_rotated_at: u64,
+    tor: bool,
+    bridges: Vec<String>,
+}
+
+impl From<SettingsV2> for Settings {
+    fn from(old: SettingsV2) -> Self {
+        Self {
+            keep_secs: old.keep_secs,
+            prekey_rotated_at: old.prekey_rotated_at,
+            tor: old.tor,
+            bridges: old.bridges,
+            ..Self::default()
         }
     }
 }
@@ -59,7 +83,8 @@ impl Store {
         };
         let sealed = sealed.map_err(damaged)?;
         self.unseal("settings", &sealed)
-            .or_else(|_| Ok(self.unseal::<SettingsV1>("settings", &sealed)?.into()))
+            .or_else(|_| Ok(self.unseal::<SettingsV2>("settings", &sealed)?.into()))
+            .or_else(|_: StoreError| Ok(self.unseal::<SettingsV1>("settings", &sealed)?.into()))
     }
 
     /// Replace the settings.
@@ -92,6 +117,20 @@ mod tests {
         store.conn.execute(sql, [sealed]).unwrap();
         let settings = store.settings().unwrap();
         assert_eq!((settings.keep_secs, settings.tor), (Some(7), true));
+        let old = SettingsV2 {
+            keep_secs: None,
+            prekey_rotated_at: 1_800_000_000,
+            tor: false,
+            bridges: vec!["1.2.3.4:5".into()],
+        };
+        let sealed = store.seal("settings", &old).unwrap();
+        store
+            .conn
+            .execute("UPDATE settings SET data = ?1", [sealed])
+            .unwrap();
+        let settings = store.settings().unwrap();
+        assert_eq!((settings.tor, settings.lan), (false, true));
+        assert_eq!(settings.bridges, ["1.2.3.4:5"]);
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().unwrap(), settings);
     }

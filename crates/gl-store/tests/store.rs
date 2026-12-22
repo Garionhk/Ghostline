@@ -520,6 +520,7 @@ fn settings_survive_restarts() {
         prekey_rotated_at: NOW,
         tor: false,
         bridges: vec!["1.2.3.4:5".into()],
+        lan: false,
     };
     store.save_settings(&settings).unwrap();
     drop(store);
@@ -746,6 +747,22 @@ fn deleted_data_leaves_the_files_even_in_encrypted_form() {
     drop(store);
     let after = setup.raw();
     assert!(!bodies.iter().any(|b| contains(&after, b)));
+}
+
+/// Deleted data must not linger in the journal while the app keeps running.
+#[test]
+fn the_journal_is_emptied_after_every_change() {
+    let setup = Setup::new();
+    let mut store = setup.open();
+    let bob = Identity::generate("Bob");
+    let id = store.add_contact(contact(&bob)).unwrap();
+    let new = text(Thread::Contact(id), Some(id), "short-lived");
+    let key = store.add_message(&new).unwrap().unwrap();
+    store.delete_messages(&[key]).unwrap();
+    let journal = setup.dir.path().join(format!("{DB_FILE_NAME}-journal"));
+    assert_eq!(fs::metadata(&journal).map_or(0, |m| m.len()), 0);
+    drop(store);
+    assert!(!journal.exists() || fs::metadata(&journal).unwrap().len() == 0);
 }
 
 #[test]

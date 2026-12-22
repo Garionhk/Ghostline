@@ -175,6 +175,7 @@ impl Engine {
                         onion: c.info.onion.clone(),
                     })
                     .collect(),
+                lan: settings.lan,
                 tor: onion.map(|onion| NetTor {
                     onion,
                     bridges: settings.bridges,
@@ -301,6 +302,11 @@ impl Engine {
         Ok(self.me()?.name())
     }
 
+    /// Our Ed25519 identity key, as it appears on rosters.
+    pub fn my_key(&self) -> Result<[u8; 32], CoreError> {
+        Ok(self.me()?.keys().bundle().verify_key)
+    }
+
     /// Our contact card, to give to others.
     pub fn my_card(&self) -> Result<String, CoreError> {
         Ok(Card::export(self.me()?, self.store.settings()?.tor)?)
@@ -351,6 +357,22 @@ impl Engine {
         self.keep_secs = keep_secs;
         self.next_purge = 0;
         self.tick()
+    }
+
+    /// Turn the local network on or off, for example in a café.
+    pub fn set_lan(&mut self, on: bool) -> Result<(), CoreError> {
+        let mut settings = self.store.settings()?;
+        settings.lan = on;
+        self.store.save_settings(&settings)?;
+        self.network_changed = true;
+        Ok(())
+    }
+
+    /// Our onion address, if Tor is turned on.
+    pub fn my_onion(&self) -> Result<Option<String>, CoreError> {
+        let on = self.store.settings()?.tor;
+        let onion = self.me()?.onion().filter(|_| on);
+        Ok(onion.map(|key| key.address().to_owned()))
     }
 
     /// How Tor is doing.
@@ -586,6 +608,11 @@ impl Engine {
     /// All groups.
     pub fn groups(&self) -> Result<Vec<(GroupKey, Group)>, CoreError> {
         Ok(self.store.groups()?)
+    }
+
+    /// One group.
+    pub fn group(&self, key: GroupKey) -> Result<Group, CoreError> {
+        Ok(self.store.group(key)?)
     }
 
     /// Create a group with us as its admin.

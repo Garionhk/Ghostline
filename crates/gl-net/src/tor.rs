@@ -48,10 +48,10 @@ pub struct TorProgram {
 }
 
 impl TorProgram {
-    /// Look for tor next to Ghostline, on the `PATH` and in Tor Browser.
-    pub fn find(data_dir: PathBuf) -> Option<Self> {
-        let beside = env::current_exe().ok()?.parent()?.join("tor");
-        let mut places = vec![beside];
+    /// Look for tor in a folder `tor` in `program_dir`, on the `PATH` and in Tor
+    /// Browser.
+    pub fn find(program_dir: &Path, data_dir: PathBuf) -> Option<Self> {
+        let mut places = vec![program_dir.join("tor")];
         places.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
         if cfg!(windows) {
             for base in ["USERPROFILE", "LOCALAPPDATA"] {
@@ -199,7 +199,12 @@ async fn run(
     state: &watch::Sender<State>,
 ) -> Result<(), Failure> {
     let config = configuration(program, bridges)?;
-    prepare_dir(&program.data_dir).map_err(|err| format!("cannot use its folder: {err}"))?;
+    let dir = usable_dir(&program.data_dir);
+    let program = &TorProgram {
+        data_dir: dir.path.clone(),
+        ..program.clone()
+    };
+    prepare_dir(&dir.path).map_err(|err| format!("cannot use its folder: {err}"))?;
     let (mut child, log) = launch(program, &config)
         .await
         .map_err(|err| format!("cannot start {}: {err}", program.tor.display()))?;
@@ -223,6 +228,46 @@ async fn run(
 fn last_words(log: &Mutex<VecDeque<String>>) -> String {
     let log = log.lock().expect("no panics while locked");
     log.iter().cloned().collect::<Vec<_>>().join(" | ")
+}
+
+struct UsableDir {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl Drop for UsableDir {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// On macOS and Linux tor insists on a folder only we can read. The formats
+/// usual on USB sticks cannot provide that, so use a temporary folder then. It
+/// holds nothing about us or our contacts.
+fn usable_dir(dir: &Path) -> UsableDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let mode = fs::metadata(dir).map(|m| m.permissions().mode());
+        if mode.is_ok_and(|mode| mode & 0o077 != 0) {
+            let name: String = gl_crypto::random::<8>()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            return UsableDir {
+                path: env::temp_dir().join(format!("ghostline-tor-{name}")),
+                temporary: true,
+            };
+        }
+    }
+    UsableDir {
+        path: dir.to_owned(),
+        temporary: false,
+    }
 }
 
 fn prepare_dir(dir: &Path) -> io::Result<()> {
@@ -306,6 +351,14 @@ async fn launch(program: &TorProgram, config: &str) -> io::Result<(Child, Log)> 
     if let Some(transports) = &program.transports {
         let transports = std::path::absolute(transports)?;
         expose_transports(&mut command, &transports, &program.data_dir)?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = std::path::absolute(&program.tor)?.parent() {
+        // The official package brings its own libraries.
+        let old = env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let all = std::iter::once(dir.to_owned()).chain(env::split_paths(&old));
+        let all = env::join_paths(all).map_err(io::Error::other)?;
+        command.env("LD_LIBRARY_PATH", all);
     }
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW

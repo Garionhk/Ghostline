@@ -4,17 +4,31 @@ Implemented in `gl-store`. Encryption is described in [PROTOCOL.md](PROTOCOL.md)
 
 ## Files
 
+Everything is in the folder `data` next to the program, unless `GHOSTLINE_DATA_DIR`
+says otherwise.
+
 | Path in the data folder | Content |
 |---|---|
 | `ghostline.sqlite3` | Database |
-| `ghostline.sqlite3-journal` | Exists only while a change is being written |
+| `ghostline.sqlite3-journal` | Empty except while a change is being written |
+| `app.json` | Language and idle lock time, not encrypted |
+| `webview/` | Working files of the window. Runs in private mode and is emptied at every start |
 | `attachments/<random name>` | One encrypted attachment each |
 | `tor/` | State of the `tor` program, such as the relays it uses to enter the network. Not encrypted, but holds nothing about you or your contacts |
 
 Only one Ghostline can use a data folder at a time. This is a security rule: two
 copies would reuse message keys. For the same reason, **do not restore an old copy
 of the folder over a newer one and keep using it.** Conversations would continue
-from old keys. On macOS and Linux the folder is readable by its owner only.
+from old keys. This also applies to copying a portable folder to a second computer and
+using both. On macOS and Linux the folder is readable by its owner only.
+
+### On a USB stick
+
+Closing the window writes everything, closes the database and stops `tor` before the
+program ends. Pulling the stick out earlier can lose the last change but should not
+damage the database. The computer may still remember that a program named Ghostline ran
+and which files were opened or saved, for example in its list of recent files. Memory
+that Windows moved to its page file can contain parts of messages.
 
 ## What someone with the disk can see
 

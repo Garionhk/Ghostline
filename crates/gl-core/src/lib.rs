@@ -18,8 +18,9 @@ pub use engine::Engine;
 pub use error::CoreError;
 pub use event::Event;
 // What a UI needs to work with the core.
-pub use gl_crypto::KdfParams;
+pub use gl_crypto::{CryptoError, KdfParams};
 pub use gl_net::{NetConfig, NetEvent, TorProgram, TorStatus};
+pub use gl_proto::{MediaInfo, MediaKind};
 pub use gl_store::{
     Body, Contact, ContactId, ContactSource, Group, GroupKey, GroupStatus, Message, MessageKey,
     Settings, Status, Store, StoreError, Thread,

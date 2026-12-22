@@ -73,9 +73,10 @@ ghostline/
 `Command`s over an mpsc channel and receives `Event`s back: `MessageReceived`,
 `StatusChanged`, `PresenceChanged`, `TorStatus`, `GroupChanged`, and so on.
 
-**Data location.** `%APPDATA%\Ghostline`, `~/Library/Application Support/Ghostline`, or
-`$XDG_DATA_HOME/ghostline`. Override with `GHOSTLINE_DATA_DIR`, which also lets two
-instances run side by side for testing.
+**Data location.** Portable, decided 2026-12-21: everything is in a folder `data` next to
+the program, so Ghostline runs from a USB stick without installation and leaves nothing
+in the user's profile. If that folder cannot be written to, Ghostline says so instead of
+using another place. `GHOSTLINE_DATA_DIR` overrides it for tests.
 
 ## 4. Crate choices
 
@@ -127,7 +128,7 @@ Plan: A in v1, behind a `TorBackend` trait so we can switch to Arti once it is r
 | 3 | **gl-net (LAN) + gl-core + gl-cli** | Two `gl-cli` peers on one machine exchange text, an image, receipts, disappearing messages and a 3-member group with relay. Locking buffers inbound frames and unlocking drains them. Then you run two real machines on your LAN. |
 | 4 | **Tor transport**: process supervisor with no orphans, bootstrap %, stable onion address, SOCKS dial, presence, bridges | Two peers message over onion; the address is unchanged after a restart. |
 | 5 | **Desktop UI**: full feature parity with the PySide6 GUI; i18n en/zh-Hant/zh-Hans; auto-lock; shortcuts; QR show + scan from image | You use it day to day on Windows. |
-| 6 | **Packaging + macOS/Linux bring-up**: installers, per-OS tor bundling or detection, icons, signing/notarization notes | Install and message across all three OSes. |
+| 6 | **Packaging + macOS/Linux bring-up**: the portable folder on all systems (instead of installers), Tor on FAT-formatted sticks under Linux, per-OS tor bundling or detection, icons, signing/notarization notes | Install and message across all three OSes. |
 | 7 | **Extras (optional)**: camera QR scan, SQLCipher whole-DB encryption, mlock for key pages, Arti backend, duress passphrase, Android | Separate approvals. |
 
 Rough size: about 5–6k lines of Rust for the core, plus the UI. Phases 1–4 carry the risk.
@@ -147,4 +148,5 @@ Phase 5 is large but straightforward.
 - **New crypto design** (X3DH-lite, blinded tags): kept small and documented in PROTOCOL.md, built only from standard primitives. A review pass is recommended before release.
 - **Licence of bundled Tor**: current official builds of `tor` are covered by the GPL (version 3), unlike Ghostline. Shipping it as a separate program is common practice, but its licence texts and source offer must come with it. To settle in phase 6.
 - **Tor bundling on macOS/Linux**: Gatekeeper quarantine on bundled binaries. Fallback is a system `tor` on PATH.
+- **Copied data folders**: a portable folder invites copying. Two copies in use would reuse message keys, and Ghostline cannot detect it. Documented for users; worth a technical safeguard later.
 - **Linux webview differences** (if Tauri is chosen): tested in phase 6.
