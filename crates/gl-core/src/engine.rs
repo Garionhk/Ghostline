@@ -28,7 +28,7 @@ use tracing::{debug, warn};
 use crate::{
     CoreError, Event,
     metadata::{self, Cleaned},
-    work::{ASK_BEYOND, Work},
+    work::{ASK_BEYOND, MAX_FORWARD_BYTES, RELAYED_RETRY_SECS, Work, is_receipt},
 };
 
 /// Unconfirmed packets allowed per contact.
@@ -38,6 +38,8 @@ const WINDOW: u32 = 4;
 /// noticed sooner, and then everything is sent again at once.
 const ACK_TIMEOUT_SECS: u64 = 60;
 const ACK_TIMEOUT_MAX_SECS: u64 = 300;
+/// Entries waiting longer than this were put aside on purpose.
+const ASIDE_SECS: u64 = 600;
 const PURGE_EVERY_SECS: u64 = 10;
 /// A new prekey is made weekly. Messages that opened a conversation become
 /// unreadable to a later thief once the prekey they used is gone.
@@ -60,8 +62,12 @@ pub struct Engine {
     /// Peers that can wait with an attachment.
     patient: HashSet<Fingerprint>,
     ask_beyond: u64,
+    /// Normally [`MAX_FORWARD_BYTES`].
+    forward_limit: u64,
     /// When we last sent our keys to a contact who seemed to need them.
     announced: HashMap<ContactId, u64>,
+    /// When we last sent everything again to someone because of new keys.
+    repeated: HashMap<ContactId, u64>,
     events: Vec<Event>,
     outgoing: Vec<(Fingerprint, Vec<u8>)>,
     /// Contacts to call because something is waiting for them.
@@ -89,7 +95,9 @@ impl Engine {
             online: BTreeSet::new(),
             patient: HashSet::new(),
             ask_beyond: ASK_BEYOND,
+            forward_limit: MAX_FORWARD_BYTES,
             announced: HashMap::new(),
+            repeated: HashMap::new(),
             events: Vec::new(),
             outgoing: Vec::new(),
             calls: BTreeSet::new(),
@@ -104,6 +112,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn limit_space_for_tests(&mut self, bytes: u64) {
         self.ask_beyond = bytes;
+    }
+
+    /// Hold at most this many bytes for a group member who is away.
+    #[doc(hidden)]
+    pub fn limit_forwarding_for_tests(&mut self, bytes: u64) {
+        self.forward_limit = bytes;
     }
 
     // ---- driving the engine ----
@@ -142,6 +156,8 @@ impl Engine {
                 self.online.remove(&peer);
                 if let Some(id) = self.contact_with(peer) {
                     self.events.push(Event::Presence(id, false));
+                    self.look_around();
+                    self.store.retry_nearby(self.now + RELAYED_RETRY_SECS)?;
                 }
             }
             NetEvent::Tor(status) => {
@@ -761,10 +777,12 @@ impl Engine {
                 now: self.now,
                 events: &mut events,
                 announced: &mut self.announced,
+                repeated: &mut self.repeated,
                 wanted: &mut wanted,
                 network_changed: &mut network_changed,
                 patient: &self.patient,
                 ask_beyond: self.ask_beyond,
+                forward_limit: self.forward_limit,
             })
         })?;
         self.events.append(&mut events);
@@ -781,7 +799,10 @@ impl Engine {
     /// A contact connected: send again what they may have missed.
     fn greet(&mut self, peer: Fingerprint) -> Result<(), CoreError> {
         if let Some(id) = self.contact_with(peer) {
+            self.look_around();
             self.store.retry_now(id, self.now)?;
+            self.store.retry_for(id, self.now + ASIDE_SECS)?;
+            self.store.retry_nearby(self.now + RELAYED_RETRY_SECS)?;
             self.events.push(Event::Presence(id, true));
             self.show_card(peer)?;
         }
@@ -801,8 +822,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Tell the store who is connected.
+    fn look_around(&mut self) {
+        let peers = self.online.iter();
+        let nearby: Vec<_> = peers.filter_map(|p| self.contact_with(*p)).collect();
+        self.store.set_nearby(&nearby);
+    }
+
     /// Hand due packets for connected contacts to the network.
     fn flush(&mut self) -> Result<(), CoreError> {
+        self.look_around();
         for peer in self.online.clone() {
             let Some(id) = self.contact_with(peer) else {
                 continue;
@@ -820,7 +849,7 @@ impl Engine {
                 }
                 for entry in entries {
                     // The session is saved before the packet can leave.
-                    match self.prepare(&entry) {
+                    match self.prepare(&entry, id) {
                         Ok(packet) => self.outgoing.push((peer, packet)),
                         Err(err) => {
                             warn!("could not prepare a message: {err}");
@@ -834,8 +863,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Encrypt a queue entry and note that it was sent.
-    fn prepare(&mut self, entry: &OutboxEntry) -> Result<Vec<u8>, CoreError> {
+    /// Encrypt a queue entry for `hop` and note that it was sent.
+    fn prepare(&mut self, entry: &OutboxEntry, hop: ContactId) -> Result<Vec<u8>, CoreError> {
         let me = &self.user.as_ref().ok_or(CoreError::Locked)?.identity;
         let now = self.now;
         let new = &entry.new;
@@ -845,7 +874,7 @@ impl Engine {
                 OutboxItem::Envelope(bytes) => Envelope::decode(bytes)?,
                 OutboxItem::Chunk { index } => chunk(store, entry, *index, now)?,
             };
-            if new.recipient != new.contact {
+            if new.recipient != hop {
                 // Pass it through the admin, who cannot read the inside.
                 let to = store.contact(new.recipient)?.keys.bundle().verify_key;
                 let group = envelope
@@ -860,9 +889,10 @@ impl Engine {
                     content: Content::GroupRelay { group, to, frame },
                 };
             }
-            let frame = encrypt(store, me, new.contact, &envelope)?;
+            let frame = encrypt(store, me, hop, &envelope)?;
             let packet = Packet::Frame(frame).encode()?;
-            if new.urgent {
+            // Recipients do not confirm confirmations; admins do.
+            if new.recipient == hop && is_receipt(&new.item) {
                 store.dequeue(entry.id)?;
             } else {
                 store.defer(entry.id, now + ack_timeout(entry.attempts))?;

@@ -12,17 +12,20 @@ use gl_store::{
     Body, ChunkOutcome, ContactId, Hold, Known, Message, MessageKey, NewMessage, NewOutboxEntry,
     OutboxItem, PendingFrame, Status, Store, StoreError, Thread,
 };
+use sha2::{Digest, Sha256};
 use tracing::debug;
 
 use crate::{CoreError, Event, engine::is_direct, groups::Room};
 
+/// Seconds between complete repetitions because someone sent new keys.
+const REPEAT_EVERY_SECS: u64 = 30;
 /// Seconds between unasked key announcements to the same person.
 const ANNOUNCE_EVERY_SECS: u64 = 60;
 /// Once the admin has a relayed message, wait this long for the recipient's
 /// own confirmation before trying again.
-const RELAYED_RETRY_SECS: u64 = 6 * 3600;
+pub(crate) const RELAYED_RETRY_SECS: u64 = 6 * 3600;
 /// Most bytes an admin holds for a member who is away.
-const MAX_FORWARD_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_FORWARD_BYTES: u64 = 256 * 1024 * 1024;
 /// Larger attachments are received only once the user agrees.
 const ASK_ABOVE: u64 = 10 * 1024 * 1024;
 /// So are all others once a contact's attachments take up this much.
@@ -36,6 +39,8 @@ pub(crate) struct Work<'a> {
     pub(crate) now: u64,
     pub(crate) events: &'a mut Vec<Event>,
     pub(crate) announced: &'a mut HashMap<ContactId, u64>,
+    /// When we last sent everything again because of new keys.
+    pub(crate) repeated: &'a mut HashMap<ContactId, u64>,
     /// Contacts something was queued for.
     pub(crate) wanted: &'a mut BTreeSet<ContactId>,
     pub(crate) network_changed: &'a mut bool,
@@ -43,6 +48,8 @@ pub(crate) struct Work<'a> {
     pub(crate) patient: &'a HashSet<Fingerprint>,
     /// Normally [`ASK_BEYOND`].
     pub(crate) ask_beyond: u64,
+    /// Normally [`MAX_FORWARD_BYTES`].
+    pub(crate) forward_limit: u64,
 }
 
 impl Work<'_> {
@@ -91,15 +98,19 @@ impl Work<'_> {
             recipient,
             message,
             ack,
-            urgent: contact == recipient && is_receipt(&item),
+            urgent: is_receipt(&item),
             item,
         };
         self.store.enqueue(&new, self.now)?;
         self.wanted.insert(contact);
+        if is_direct(self.store.contact(recipient)?) {
+            self.wanted.insert(recipient);
+        }
         Ok(())
     }
 
-    /// Members reach each other only through the admin.
+    /// Members who are not contacts reach each other only through the admin.
+    /// Contacts who are connected are tried directly first.
     fn next_hop(&self, to: ContactId, room: Option<&Room>) -> Result<ContactId, CoreError> {
         let Some(room) = room.filter(|room| !room.is_admin(self.me)) else {
             return Ok(to);
@@ -250,9 +261,11 @@ impl Work<'_> {
                 debug!("could not decrypt a message: {err}");
                 if matches!(
                     err,
-                    CryptoError::UnknownSession | CryptoError::UnknownPrekey(_)
+                    CryptoError::UnknownSession
+                        | CryptoError::UnknownPrekey(_)
+                        | CryptoError::TooManySkipped
                 ) {
-                    self.repair(author, via)?;
+                    self.repair(author, via, &err)?;
                 }
                 return Ok(());
             }
@@ -269,10 +282,22 @@ impl Work<'_> {
 
     /// The author used keys we no longer have. Give them ours; they will send
     /// what we did not confirm again.
-    fn repair(&mut self, author: ContactId, via: Option<&Room>) -> Result<(), CoreError> {
+    fn repair(
+        &mut self,
+        author: ContactId,
+        via: Option<&Room>,
+        problem: &CryptoError,
+    ) -> Result<(), CoreError> {
         let last = self.announced.get(&author).copied().unwrap_or(0);
         if self.now >= last.saturating_add(ANNOUNCE_EVERY_SECS) {
             self.announced.insert(author, self.now);
+            if matches!(problem, CryptoError::TooManySkipped) {
+                // The old session cannot catch up any more.
+                let me = self.me;
+                self.store.with_sessions(author, |sessions, peer| {
+                    sessions.restart(me, peer).map_err(CoreError::from)
+                })?;
+            }
             self.send_keys(author, via)?;
         }
         Ok(())
@@ -302,7 +327,21 @@ impl Work<'_> {
                 return self.message(author, envelope, room);
             }
             Content::Receipt(id) => return self.receipt(author, room, via.is_some(), id),
-            Content::KeyUpdate(bundle) => self.key_update(author, bundle)?,
+            Content::KeyUpdate(bundle) => {
+                self.key_update(author, bundle)?;
+                self.store.with_sessions(author, |sessions, _| {
+                    sessions.follow();
+                    Ok::<_, CoreError>(())
+                })?;
+                // They could not read something, so what is on its way to them
+                // through an admin may be unreadable as well.
+                let last = self.repeated.get(&author).copied().unwrap_or(0);
+                if self.now >= last.saturating_add(REPEAT_EVERY_SECS) {
+                    self.repeated.insert(author, self.now);
+                    let limit = self.now + RELAYED_RETRY_SECS;
+                    self.store.retry_for(author, limit)?;
+                }
+            }
             Content::MediaHold(id) => {
                 let until = Some(self.now + HOLD_SECS);
                 let thread = thread_of(author, room);
@@ -327,9 +366,7 @@ impl Work<'_> {
             Content::GroupDecline(group) => self.on_decline(author, &group)?,
             Content::GroupLeave(group) => self.on_leave(author, &group)?,
             Content::GroupRelay { group, to, frame } => {
-                if !self.relay(author, &group, &to, frame)? {
-                    return Ok(());
-                }
+                self.relay(author, id, &group, &to, frame)?;
             }
             Content::GroupForward { group, frame } => self.on_forward(author, &group, &frame)?,
         }
@@ -516,15 +553,16 @@ impl Work<'_> {
         relayed: bool,
         id: MsgId,
     ) -> Result<(), CoreError> {
-        if relayed {
-            self.store.dequeue_received(from, &id)?;
-        } else {
+        // Either way it is theirs; ids for the admin are different ones.
+        self.store.dequeue_received(from, &id)?;
+        if !relayed {
             for entry in self.store.awaiting(from, &id)? {
                 if entry.new.recipient == from || is_receipt(&entry.new.item) {
                     self.store.dequeue(entry.id)?;
                 } else {
                     // The admin has it. Keep our copy until the recipient does.
-                    self.store.defer(entry.id, self.now + RELAYED_RETRY_SECS)?;
+                    self.store
+                        .put_aside(entry.id, self.now + RELAYED_RETRY_SECS)?;
                 }
             }
         }
@@ -594,32 +632,42 @@ impl Work<'_> {
 
     // ---- passing on group traffic ----
 
-    /// As admin: queue a member's frame for another member. Returns whether to
-    /// confirm it; if we have no room, the sender has to keep it.
+    /// As admin: queue a member's frame for another member. If we have no room
+    /// it is dropped. It is confirmed all the same: the author keeps it until
+    /// the recipient has it, and would otherwise wait for us with everything.
     fn relay(
         &mut self,
         from: ContactId,
+        id: MsgId,
         group: &[u8; 16],
         to: &[u8; 32],
         frame: Vec<u8>,
-    ) -> Result<bool, CoreError> {
+    ) -> Result<(), CoreError> {
         let room = self.room_with(group, from)?;
         let Some(room) = room.filter(|room| room.is_admin(self.me) && room.has(to)) else {
-            return Ok(true);
+            return Ok(());
         };
         let to = match self.store.contact_by_key(to)? {
             Some(contact) if contact.id != from => contact.id,
-            _ => return Ok(true),
+            _ => return Ok(()),
         };
-        if self.store.queued_bytes(to)? > MAX_FORWARD_BYTES {
-            return Ok(false);
+        // The author sends it again now and then. Keep only the latest copy,
+        // which is the one the recipient can read if a session was lost.
+        let author = self.store.contact(from)?.keys.fingerprint();
+        let id = forward_id(&author, &id);
+        let old = self.store.awaiting(to, &id)?;
+        if old.is_empty() && self.store.queued_bytes(to)? > self.forward_limit {
+            return Ok(());
         }
-        let forward = self.envelope(Content::GroupForward {
+        for entry in old {
+            self.store.dequeue(entry.id)?;
+        }
+        let mut forward = self.envelope(Content::GroupForward {
             group: room.body.group,
             frame,
         });
-        self.post(to, None, None, &forward)?;
-        Ok(true)
+        forward.id = id;
+        self.post(to, None, None, &forward)
     }
 
     /// As member: open a frame the admin passed on.
@@ -650,7 +698,20 @@ fn thread_of(author: ContactId, room: Option<&Room>) -> Thread {
     room.map_or(Thread::Contact(author), |room| Thread::Group(room.key))
 }
 
-fn is_receipt(item: &OutboxItem) -> bool {
+/// The same for every copy of a relayed frame. Hashed, so that a member cannot
+/// choose the id of another message and have it taken for confirmed.
+fn forward_id(author: &Fingerprint, relayed: &MsgId) -> MsgId {
+    let mut hash = Sha256::new();
+    hash.update(b"ghostline/forward");
+    hash.update(author.0);
+    hash.update(relayed);
+    let mut id = MsgId::default();
+    let length = id.len();
+    id.copy_from_slice(&hash.finalize()[..length]);
+    id
+}
+
+pub(crate) fn is_receipt(item: &OutboxItem) -> bool {
     let OutboxItem::Envelope(bytes) = item else {
         return false;
     };

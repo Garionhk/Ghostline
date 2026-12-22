@@ -73,6 +73,26 @@ impl PeerSessions {
         })
     }
 
+    /// Start a new session, because the peer's messages can no longer be read
+    /// with the current one. The old ones stay for what is still on its way.
+    pub fn restart(&mut self, me: &Identity, peer: &PeerKeys) -> Result<(), CryptoError> {
+        self.sessions.insert(0, initiate(me, peer)?);
+        self.sessions.truncate(MAX_SESSIONS);
+        Ok(())
+    }
+
+    /// Use the session the peer just wrote with, even if ours would normally
+    /// win. For when they told us that they cannot read ours.
+    pub fn follow(&mut self) {
+        let unanswered = |s: &Session| s.unconfirmed.is_some();
+        if self.sessions.len() > 1
+            && unanswered(&self.sessions[0])
+            && !unanswered(&self.sessions[1])
+        {
+            self.sessions.swap(0, 1);
+        }
+    }
+
     /// Decrypt a message. A forged, altered or replayed frame changes nothing.
     pub fn decrypt(
         &mut self,

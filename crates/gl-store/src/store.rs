@@ -35,6 +35,8 @@ pub struct Store {
     pub(crate) doomed: Vec<FileId>,
     /// Whether the cached contacts differ from the last commit.
     pub(crate) contacts_changed: bool,
+    /// Contacts we are connected to, as a JSON list for SQLite.
+    pub(crate) nearby: String,
     depth: u32,
     dir: PathBuf,
 }
@@ -81,6 +83,7 @@ impl Store {
             unlocked: None,
             doomed: Vec::new(),
             contacts_changed: false,
+            nearby: "[]".to_owned(),
             depth: 0,
             dir: dir.to_owned(),
         };

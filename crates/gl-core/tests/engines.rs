@@ -213,6 +213,21 @@ impl World {
         keys
     }
 
+    /// Disconnect and restart someone as if they had restored an old backup.
+    fn lose_sessions(&mut self, at: usize) {
+        for other in 0..self.nodes.len() {
+            self.disconnect(at, other);
+        }
+        self.nodes[at].engine = None;
+        let db = self.nodes[at].dir.path().join("ghostline.sqlite3");
+        let conn = Connection::open(db).unwrap();
+        assert!(conn.execute("DELETE FROM sessions", []).unwrap() > 0);
+        drop(conn);
+        let store = Store::open(self.nodes[at].dir.path()).unwrap();
+        self.nodes[at].engine = Some(Engine::new(store));
+        self.at(at).unlock("pass").unwrap();
+    }
+
     fn members(&mut self, at: usize, key: GroupKey) -> usize {
         let groups = self.at(at).groups().unwrap();
         let group = &groups.iter().find(|(k, _)| *k == key).unwrap().1;
@@ -438,16 +453,7 @@ fn conversations_recover_when_a_session_is_lost() {
     w.settle();
     w.say(1, to_a, "reply");
     w.settle();
-    // As if user 1 had restored an old backup.
-    w.disconnect(0, 1);
-    w.nodes[1].engine = None;
-    let db = w.nodes[1].dir.path().join("ghostline.sqlite3");
-    let conn = Connection::open(db).unwrap();
-    assert_eq!(conn.execute("DELETE FROM sessions", []).unwrap(), 1);
-    drop(conn);
-    let store = Store::open(w.nodes[1].dir.path()).unwrap();
-    w.nodes[1].engine = Some(Engine::new(store));
-    w.at(1).unlock("pass").unwrap();
+    w.lose_sessions(1);
     w.connect(0, 1);
 
     let key = w.say(0, to_b, "after");
@@ -814,6 +820,123 @@ fn group_files_and_absent_members() {
     w.settle();
     let sent = w.at(1).messages(chats[1], None, 9).unwrap();
     assert!(sent.iter().all(|m| m.delivered_to == 2), "{sent:?}");
+}
+
+#[test]
+fn conversations_recover_after_very_many_lost_packets() {
+    // Whoever writes, and whether or not they have talked before.
+    for (from, to, met) in [(0, 1, false), (1, 0, false), (0, 1, true), (1, 0, true)] {
+        let mut w = World::new(2);
+        let (there, here) = (w.chat(from, to), w.chat(to, from));
+        w.connect(0, 1);
+        w.settle();
+        if met {
+            w.say(from, there, "hello");
+            w.say(to, here, "hello");
+            w.settle();
+        }
+        let before = w.texts(to, here).len();
+        for i in 0..4 {
+            w.say(from, there, &format!("{i}"));
+        }
+        // Each connection sends the four again, and all of them are lost.
+        for _ in 0..260 {
+            w.disconnect(0, 1);
+            w.connect(0, 1);
+            w.wire.clear();
+        }
+        for _ in 0..4 {
+            w.wait(301);
+        }
+        let got = w.texts(to, here).len() - before;
+        assert_eq!(got, 4, "from {from}, met before: {met}");
+    }
+}
+
+#[test]
+fn members_who_are_contacts_do_not_need_the_admin() {
+    let mut w = World::new(3);
+    let keys = w.group();
+    let chats: Vec<_> = keys.iter().map(|k| Thread::Group(*k)).collect();
+    w.disconnect(0, 1);
+    w.disconnect(0, 2);
+    let (path, data) = w.file(1, "song.mp3", 3 * 256 * 1024);
+    let file = w.at(1).send_file(chats[1], &path).unwrap();
+    let text = w.say(1, chats[1], "the admin is asleep");
+    w.settle();
+    assert_eq!(w.received(2, chats[2]).unwrap(), data);
+    assert_eq!(
+        w.texts(2, chats[2]),
+        ["[song.mp3 Received]", "the admin is asleep"]
+    );
+    for key in [file, text] {
+        assert_eq!(w.at(1).message(key).unwrap().delivered_to, 1);
+    }
+    // One written while nobody was there goes to whoever comes first.
+    w.disconnect(1, 2);
+    w.say(2, chats[2], "anyone?");
+    w.settle();
+    w.connect(1, 2);
+    w.settle();
+    assert_eq!(w.texts(1, chats[1]).last().unwrap(), "anyone?");
+    w.connect(0, 1);
+    w.connect(0, 2);
+    w.settle();
+    for (i, chat) in chats.iter().enumerate() {
+        assert_eq!(w.texts(i, *chat).len(), 3, "user {i}");
+    }
+    // Nothing is left that would be sent again.
+    w.wait(7 * 3600);
+    w.now += 7 * 3600;
+    for i in 0..3 {
+        w.at(i).tick().unwrap();
+    }
+    w.collect();
+    assert_eq!(w.wire.len(), 0);
+}
+
+#[test]
+fn a_member_who_is_away_does_not_hold_up_the_others() {
+    let mut w = World::new(4);
+    let keys = w.group();
+    let chats: Vec<_> = keys.iter().map(|k| Thread::Group(*k)).collect();
+    for (a, b) in [(1, 2), (1, 3), (2, 3), (0, 3)] {
+        w.disconnect(a, b);
+    }
+    w.at(0).limit_forwarding_for_tests(200_000);
+    for i in 0..5 {
+        w.say(1, chats[1], &format!("{i}{}", "x".repeat(60_000)));
+        w.settle();
+    }
+    // Many attempts later the admin has not collected copies of the same.
+    for _ in 0..6 {
+        w.wait(6 * 3600 + 1);
+    }
+    w.say(1, chats[1], "still there?");
+    w.settle();
+    assert_eq!(w.texts(2, chats[2]).last().unwrap(), "still there?");
+    // The one who was away gets everything, also what the admin had no room for.
+    w.connect(0, 3);
+    w.settle();
+    w.wait(6 * 3600 + 1);
+    assert_eq!(w.texts(3, chats[3]).len(), 6);
+}
+
+#[test]
+fn group_messages_recover_soon_when_a_session_is_lost() {
+    let mut w = World::new(3);
+    let keys = w.group();
+    let chats: Vec<_> = keys.iter().map(|k| Thread::Group(*k)).collect();
+    w.disconnect(1, 2);
+    w.say(1, chats[1], "one");
+    w.settle();
+    w.lose_sessions(2);
+    w.connect(0, 2);
+    let text = w.say(1, chats[1], "two");
+    w.settle();
+    w.wait(120);
+    assert_eq!(w.texts(2, chats[2]), ["one", "two"]);
+    assert_eq!(w.at(1).message(text).unwrap().delivered_to, 2);
 }
 
 #[test]

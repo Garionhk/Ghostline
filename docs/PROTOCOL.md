@@ -149,7 +149,8 @@ at once when the peer reconnects. Repeated messages are recognised by their id.
 - At most 4 envelopes may be unconfirmed per peer. Receipts are exempt and sent
   first. Otherwise two peers with full windows would wait for each other forever.
 - A message the recipient cannot decrypt is not confirmed. The recipient sends a
-  `KeyUpdate`, which establishes a working session, and the sender tries again.
+  `KeyUpdate`, which establishes a working session, and the sender tries again. The
+  same happens if more than 1000 messages in a row were lost.
 - `ttl` counts from arrival: for the recipient when the message is complete, for the
   author when the `Receipt` comes.
 
@@ -161,10 +162,16 @@ anyone's keys. The admin can still invent members. Rules: at most 30 members, no
 duplicates, the admin is a member, and an update must have the same group and
 admin and a higher epoch.
 
-Group messages are encrypted separately for each member. Members send them to the
-admin inside a `GroupRelay`; the admin confirms, stores and forwards them. The
-author keeps each message until the recipient has confirmed it too and otherwise
-sends it again every 6 hours. The admin cannot read relayed messages but does see who writes to whom, when, and roughly how much.
+Group messages are encrypted separately for each member. A member who is a
+contact and connected gets them directly. Otherwise, or if that is not confirmed,
+they go to the admin inside a `GroupRelay`; the admin confirms, stores and forwards
+them. The author keeps each message until the recipient has confirmed it too and
+otherwise sends it again every 6 hours, or at once when the recipient sends a
+`KeyUpdate`. The admin keeps only the latest copy of each, and none if more than
+256 MiB wait for that member; the author's next attempt then brings it.
+The admin cannot read relayed messages but does see who writes to whom, when, and
+roughly how much. Someone who joins does not get what was written before the author
+knew about them.
 Rosters contain no addresses.
 
 ## 6. Stored data

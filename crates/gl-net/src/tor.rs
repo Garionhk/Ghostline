@@ -29,8 +29,9 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-const START_TIMEOUT: Duration = Duration::from_secs(30);
-const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Long, because tor can be busy for a while on a slow computer or USB stick.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_MIN: Duration = Duration::from_secs(5);
 const RESTART_MAX: Duration = Duration::from_secs(300);
@@ -579,7 +580,13 @@ impl Control {
             lines: BufReader::new(reader).lines(),
             writer,
         };
-        let cookie = fs::read(dir.join(COOKIE_FILE)).map_err(text_of)?;
+        let cookie = loop {
+            // Tor may write it a moment later than the address.
+            match fs::read(dir.join(COOKIE_FILE)) {
+                Ok(cookie) if cookie.len() == 32 => break cookie,
+                _ => sleep(Duration::from_millis(100)).await,
+            }
+        };
         let cookie: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
         control.send(&format!("AUTHENTICATE {cookie}")).await?;
         Ok(control)

@@ -39,8 +39,9 @@ pub struct NewOutboxEntry {
     pub message: Option<MessageKey>,
     /// Id that `contact` will confirm.
     pub ack: MsgId,
-    /// This is itself a confirmation. It must not wait behind entries that
-    /// wait for one, or both sides could wait for each other forever.
+    /// This is itself a confirmation. It does not count as in flight and must
+    /// not wait behind entries that wait for one, or both sides could wait for
+    /// each other forever.
     pub urgent: bool,
     /// What to deliver.
     pub item: OutboxItem,
@@ -79,8 +80,19 @@ impl Store {
         })
     }
 
-    /// Up to `limit` due entries for a contact, in the order they were queued:
-    /// either the urgent ones or the others.
+    /// Say which contacts we are connected to. What would pass through a
+    /// group's admin then goes straight to its recipient if possible.
+    pub fn set_nearby(&mut self, contacts: &[ContactId]) {
+        let ids: Vec<_> = contacts.iter().map(|id| id.0.to_string()).collect();
+        self.nearby = format!("[{}]", ids.join(","));
+    }
+
+    /// Up to `limit` due entries to hand to a contact, in the order they were
+    /// queued: either the urgent ones or the others.
+    ///
+    /// An entry for the admin to pass on is first tried directly. If that is
+    /// not confirmed, perhaps because the recipient does not know yet that we
+    /// are in the group, it takes the way through the admin.
     pub fn due(
         &self,
         contact: ContactId,
@@ -89,8 +101,12 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<OutboxEntry>, StoreError> {
         self.query_outbox(
-            "contact = ?1 AND urgent = ?2 AND next_retry <= ?3 ORDER BY id LIMIT ?4",
-            params![contact.0, urgent, sql_time(now), limit],
+            "((contact = ?1 AND NOT (recipient <> ?1 AND attempts = 0
+                 AND recipient IN (SELECT value FROM json_each(?5))))
+              OR (recipient = ?1 AND contact <> ?1 AND (attempts = 0
+                 OR contact NOT IN (SELECT value FROM json_each(?5)))))
+             AND urgent = ?2 AND next_retry <= ?3 ORDER BY id LIMIT ?4",
+            params![contact.0, urgent, sql_time(now), limit, self.nearby],
         )
     }
 
@@ -134,13 +150,18 @@ impl Store {
         Ok(entries)
     }
 
-    /// Entries sent to a contact that they have not confirmed yet.
+    /// Entries sent to a contact that they have not confirmed yet. Direct
+    /// attempts that failed once do not count, so they block nothing.
     pub fn in_flight(&self, contact: ContactId, now: u64) -> Result<u32, StoreError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT count(*) FROM outbox
-             WHERE contact = ?1 AND NOT urgent AND attempts > 0 AND next_retry > ?2 AND next_retry <= ?3",
+             WHERE ((contact = ?1 AND NOT (recipient <> ?1 AND attempts = 1
+                     AND recipient IN (SELECT value FROM json_each(?4))))
+                 OR (recipient = ?1 AND contact <> ?1 AND attempts = 1))
+               AND NOT urgent AND attempts > 0 AND next_retry > ?2 AND next_retry <= ?3",
         )?;
-        let window = params![contact.0, sql_time(now), sql_time(now + ASIDE_SECS)];
+        let until = sql_time(now + ASIDE_SECS);
+        let window = params![contact.0, sql_time(now), until, self.nearby];
         Ok(stmt.query_row(window, |r| r.get(0))?)
     }
 
@@ -158,6 +179,39 @@ impl Store {
         self.conn.execute(
             "UPDATE outbox SET attempts = attempts + 1, next_retry = ?2 WHERE id = ?1",
             params![id.0, sql_time(next_retry)],
+        )?;
+        Ok(())
+    }
+
+    /// Do not send an entry before `until`. It no longer counts as in flight.
+    pub fn put_aside(&mut self, id: OutboxId, until: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = 0, next_retry = ?2 WHERE id = ?1",
+            params![id.0, sql_time(until)],
+        )?;
+        Ok(())
+    }
+
+    /// Send what `recipient` has not confirmed again now, whichever way it
+    /// goes, except entries put aside until after `limit`.
+    pub fn retry_for(&mut self, recipient: ContactId, limit: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = 0, next_retry = 0
+             WHERE recipient = ?1 AND next_retry <= ?2",
+            params![recipient.0, sql_time(limit)],
+        )?;
+        Ok(())
+    }
+
+    /// Try entries for connected contacts directly that are with an admin we
+    /// are not connected to, except those put aside until after `limit`.
+    pub fn retry_nearby(&mut self, limit: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = 0, next_retry = 0
+             WHERE contact <> recipient AND next_retry <= ?2
+               AND recipient IN (SELECT value FROM json_each(?1))
+               AND contact NOT IN (SELECT value FROM json_each(?1))",
+            params![self.nearby, sql_time(limit)],
         )?;
         Ok(())
     }
