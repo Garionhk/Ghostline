@@ -333,6 +333,9 @@ impl Work<'_> {
                 let known = self.store.known(thread, author, &id)?;
                 // An attachment is confirmed once it is complete.
                 if known == Known::Stored(Status::Receiving) {
+                    if let Some(key) = added {
+                        self.events.push(Event::Receiving(key, 0));
+                    }
                     return Ok(());
                 }
                 if let Some(key) = added {
@@ -347,9 +350,12 @@ impl Work<'_> {
             } => {
                 let outcome = self
                     .store
-                    .add_chunk(thread, author, &parent, index, &data)?;
+                    .add_chunk(thread, author, &parent, index, &data, self.now)?;
                 match outcome {
-                    ChunkOutcome::Pending => self.confirm(author, room, id),
+                    ChunkOutcome::Pending(key, received) => {
+                        self.events.push(Event::Receiving(key, received));
+                        self.confirm(author, room, id)
+                    }
                     ChunkOutcome::Complete(key) => {
                         self.events.push(Event::Message(thread, key));
                         self.confirm(author, room, parent)
@@ -391,7 +397,7 @@ impl Work<'_> {
             }
         }
         let thread = room.map_or(Thread::Contact(from), |room| Thread::Group(room.key));
-        if let Some(key) = self.store.add_receipt(thread, from, &id)? {
+        if let Some(key) = self.store.add_receipt(thread, from, &id, self.now)? {
             self.events.push(Event::MessageChanged(key));
         }
         Ok(())

@@ -214,7 +214,8 @@ export class ChatView {
       if (message.key === this.firstUnread) items.push(h("li", { class: "note new" }, t("chat.new")));
       const showAuthor = this.chat.group && message.author !== null && message.author !== lastAuthor;
       lastAuthor = message.author;
-      const state = JSON.stringify([message, showAuthor, this.chat.group?.members.length]);
+      const paused = message.status === "receiving" && this.chat.contact?.online === false;
+      const state = JSON.stringify([message, showAuthor, this.chat.group?.members.length, paused]);
       const old = this.rows.get(message.key);
       const row = old?.state === state ? old : { state, el: this.row(message, showAuthor) };
       rows.set(message.key, row);
@@ -230,19 +231,21 @@ export class ChatView {
   row(m, showAuthor) {
     const mine = m.author === null;
     const all = (this.chat.group?.members.length ?? 1) - 1;
+    const receiving = m.status === "receiving";
     let status = "";
     if (mine) {
       status = t(`status.${m.status}`);
       if (this.chat.group && m.delivered_to) status = t("status.read_by", { n: m.delivered_to, all: Math.max(all, m.delivered_to) });
-    } else if (m.status === "receiving") {
-      status = t("status.receiving");
+    } else if (receiving) {
+      status = this.progressText(m);
     }
     const meta = h(
       "p",
       { class: "meta" },
       m.expires ? h("span", { title: t("chat.expires", { when: `${day(m.expires)} ${clock(m.expires)}` }) }, icon("clock")) : null,
+      m.timer ? h("span", { title: t("chat.timer") }, icon("clock")) : null,
       h("time", {}, clock(m.ts)),
-      status ? h("span", {}, status) : null,
+      status ? h("span", receiving ? { class: "progress-text", "aria-live": "off" } : {}, status) : null,
     );
     const body = m.kind === "text" ? h("p", { class: "text" }, m.text) : this.file(m);
     const bubble = h("div", { class: "bubble" }, showAuthor ? h("p", { class: "author" }, m.author) : null, body, meta);
@@ -275,7 +278,10 @@ export class ChatView {
       h("div", { class: "file-head" }, icon(m.kind), h("span", { class: "name" }, m.text), h("small", {}, bytes(m.size))),
       actions,
     );
-    if (!ready) return el;
+    if (!ready) {
+      el.append(h("progress", { max: m.size, value: m.received ?? 0, "aria-label": t("file.progress") }));
+      return el;
+    }
     // Nothing is opened until the user asks: decoding a file from someone else
     // always carries some risk.
     if (PICTURES.includes(m.mime)) actions.append(button(t("file.view"), () => this.view(m), "small"));
@@ -291,6 +297,22 @@ export class ChatView {
     }
     actions.append(button(t("file.save"), () => this.save(m), "small"));
     return el;
+  }
+
+  progressText(m) {
+    // 100 % is for the finished file, which has been checked as well.
+    const n = Math.min(99, Math.floor((100 * (m.received ?? 0)) / Math.max(1, m.size)));
+    return t(this.chat.contact?.online === false ? "status.paused" : "status.receiving", { n, done: bytes(m.received ?? 0) });
+  }
+
+  /** More of a file has arrived. */
+  progress(key, received) {
+    const m = this.messages.find((message) => message.key === key);
+    const el = this.rows.get(key)?.el;
+    if (m?.status !== "receiving" || !el) return;
+    m.received = received;
+    el.querySelector("progress").value = received;
+    el.querySelector(".progress-text").textContent = this.progressText(m);
   }
 
   async fetch(m) {

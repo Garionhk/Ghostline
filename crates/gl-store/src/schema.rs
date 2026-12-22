@@ -4,7 +4,8 @@ use crate::StoreError;
 
 /// `MIGRATIONS[n]` upgrades a database from version `n` to `n + 1`. Never edit
 /// a migration that has been released; append a new one.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE keystore (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     blob  BLOB NOT NULL
@@ -78,7 +79,16 @@ CREATE TABLE pending (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     frame  BLOB NOT NULL
 );
-"];
+",
+    "
+-- Seconds until a message disappears, while its timer has not started because
+-- the message is still on its way. Afterwards expires_at is set instead.
+ALTER TABLE messages ADD COLUMN ttl INTEGER;
+UPDATE messages SET ttl = max(expires_at - stored_at, 0), expires_at = NULL
+WHERE expires_at IS NOT NULL
+  AND (status = 4 OR id IN (SELECT message FROM outbox WHERE message IS NOT NULL));
+",
+];
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;

@@ -60,6 +60,9 @@ pub fn tor(status: &TorStatus) -> Value {
 pub fn event(event: &Event) -> Value {
     match event {
         Event::Message(thread, key) => json!({ "type": "message", "thread": thread, "key": key }),
+        Event::Receiving(key, received) => {
+            json!({ "type": "receiving", "key": key, "received": received })
+        }
         Event::MessageChanged(key) => json!({ "type": "changed", "key": key }),
         Event::MessagesDeleted => json!({ "type": "deleted" }),
         Event::Presence(..) => json!({ "type": "presence" }),
@@ -235,6 +238,8 @@ pub struct MessageView {
     author: Option<String>,
     ts: u64,
     expires: Option<u64>,
+    /// It will disappear, but its timer has not started yet.
+    timer: bool,
     status: &'static str,
     delivered_to: u32,
     kind: &'static str,
@@ -242,6 +247,8 @@ pub struct MessageView {
     text: String,
     mime: Option<String>,
     size: Option<u64>,
+    /// Bytes we have of an incomplete attachment.
+    received: Option<u64>,
 }
 
 pub fn message(engine: &Engine, message: Message) -> Result<MessageView> {
@@ -257,6 +264,7 @@ pub fn message(engine: &Engine, message: Message) -> Result<MessageView> {
         author: author.map(|c| c.info.name),
         ts: message.ts,
         expires: message.expires_at,
+        timer: message.ttl.is_some(),
         status: match message.status {
             Status::Sending => "sending",
             Status::Sent => "sent",
@@ -266,6 +274,7 @@ pub fn message(engine: &Engine, message: Message) -> Result<MessageView> {
             Status::Received => "received",
         },
         delivered_to: message.delivered_to,
+        received: message.received,
         kind,
         text,
         mime: info.as_ref().map(|i| i.mime.clone()),

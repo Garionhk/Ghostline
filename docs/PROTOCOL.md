@@ -129,6 +129,8 @@ at once when the peer reconnects. Repeated messages are recognised by their id.
   first. Otherwise two peers with full windows would wait for each other forever.
 - A message the recipient cannot decrypt is not confirmed. The recipient sends a
   `KeyUpdate`, which establishes a working session, and the sender tries again.
+- `ttl` counts from arrival: for the recipient when the message is complete, for the
+  author when the `Receipt` comes.
 
 ## 5. Groups
 

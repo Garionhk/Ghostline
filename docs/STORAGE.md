@@ -77,6 +77,9 @@ sender repeats it.
   repeated delivery does not bring it back.
 - Expired messages are deleted even while the app is locked. Expiry uses this
   device's clock, not the sender's.
+- A message still on its way is never deleted automatically: neither ours while a
+  recipient has not confirmed it, nor an attachment we have only partly. Its timer
+  starts when it has arrived. The user can always delete it.
 
 **Limits.** SSDs, snapshots, backups and SQLite's temporary journal can keep old
 copies that cannot be overwritten. Those copies are encrypted, but someone who has

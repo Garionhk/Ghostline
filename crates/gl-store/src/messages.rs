@@ -80,7 +80,7 @@ pub struct NewMessage {
     pub ts: u64,
     /// Our clock, Unix seconds.
     pub now: u64,
-    /// Seconds until it disappears, counted from `now`.
+    /// Seconds until it disappears, counted from when it has arrived.
     pub ttl: Option<u32>,
     /// Content.
     pub body: Body,
@@ -105,10 +105,14 @@ pub struct Message {
     pub ts: u64,
     /// When it disappears, Unix seconds.
     pub expires_at: Option<u64>,
+    /// Seconds it will stay once it has arrived, if it is still on its way.
+    pub ttl: Option<u32>,
     /// How many recipients confirmed it (ours only).
     pub delivered_to: u32,
     /// Attachment file.
     pub file: Option<FileId>,
+    /// Bytes of the attachment we have, if it is still incomplete.
+    pub received: Option<u64>,
     /// Content.
     pub body: Body,
 }
@@ -129,8 +133,8 @@ pub enum Known {
 pub enum ChunkOutcome {
     /// We are not waiting for this chunk.
     Unexpected,
-    /// Stored; more are needed.
-    Pending,
+    /// Stored; more are needed. Contains the number of bytes we have.
+    Pending(MessageKey, u64),
     /// All chunks arrived and the content is correct.
     Complete(MessageKey),
     /// All chunks arrived but the content does not match the announced hash.
@@ -140,7 +144,13 @@ pub enum ChunkOutcome {
 
 const COLUMNS: &str =
     "id, msg_id, contact, grp, outgoing, status, read, ts, expires_at, file, body,
-    (SELECT count(*) FROM receipts WHERE message = messages.id)";
+    (SELECT count(*) FROM receipts WHERE message = messages.id), ttl, have";
+
+/// Messages still on their way: ours that someone has not confirmed yet, and
+/// attachments we have only partly. They are never deleted on their own.
+const ON_THE_WAY: &str =
+    "(status = 4 OR EXISTS (SELECT 1 FROM outbox WHERE message = messages.id))";
+const _: () = assert!(Status::Receiving as i64 == 4);
 
 impl Store {
     /// Store a text message, or announce an incoming attachment. Returns `None`
@@ -163,8 +173,10 @@ impl Store {
             let complete = info.chunks() == 0 && s.files.matches(&s.state()?.keys, &file, info)?;
             if !complete {
                 s.conn.execute(
-                    "UPDATE messages SET status = ?2, have = zeroblob(?3) WHERE id = ?1",
-                    params![key.0, Status::Receiving as i64, info.chunks()],
+                    "UPDATE messages SET status = ?2, have = zeroblob(?3), ttl = ?4,
+                                         expires_at = NULL
+                     WHERE id = ?1",
+                    params![key.0, Status::Receiving as i64, info.chunks(), new.ttl],
                 )?;
             }
             Ok(Some(key))
@@ -254,13 +266,16 @@ impl Store {
         };
         let context = body_context(contact, grp, outgoing, &new.msg_id);
         let body = self.seal(&context, &new.body)?;
+        // The timer of our own messages starts when they are delivered.
+        let waiting = new.ttl.filter(|_| outgoing);
         let expires_at = new
             .ttl
+            .filter(|_| !outgoing)
             .map(|ttl| sql_time(new.now.saturating_add(u64::from(ttl))));
         self.conn.execute(
             "INSERT INTO messages (msg_id, contact, grp, outgoing, status, read, ts, stored_at,
-                                   expires_at, file, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, ?7, ?8, ?9, ?10)",
+                                   expires_at, file, body, ttl)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 new.msg_id,
                 contact,
@@ -271,7 +286,8 @@ impl Store {
                 sql_time(new.now),
                 expires_at,
                 file.map(FileId::as_str),
-                body
+                body,
+                waiting
             ],
         )?;
         Ok(MessageKey(self.conn.last_insert_rowid()))
@@ -325,21 +341,42 @@ impl Store {
             (Some(contact), None) => Thread::Contact(ContactId(contact)),
             (None, None) => return Err(StoreError::Damaged("message without conversation")),
         };
+        let status = Status::from_sql(row.get(5)?)?;
+        let body = self.unseal(&context, row.get_ref(10)?.as_blob().map_err(damaged)?)?;
+        let have: Option<Vec<u8>> = row.get(13)?;
+        let received = match (&body, status) {
+            (Body::Media(info), Status::Receiving) => {
+                Some(received_bytes(info, &have.unwrap_or_default()))
+            }
+            _ => None,
+        };
         Ok(Message {
             key: MessageKey(row.get(0)?),
             msg_id,
             thread,
             author: contact.filter(|_| !outgoing).map(ContactId),
-            status: Status::from_sql(row.get(5)?)?,
+            status,
+            received,
             read: row.get(6)?,
             ts: from_sql_time(row.get(7)?),
             expires_at: row.get::<_, Option<i64>>(8)?.map(from_sql_time),
             file: file
                 .map(|f| FileId::parse(&f).ok_or(StoreError::Damaged("file name")))
                 .transpose()?,
-            body: self.unseal(&context, row.get_ref(10)?.as_blob().map_err(damaged)?)?,
+            body,
             delivered_to: row.get(11)?,
+            ttl: row.get(12)?,
         })
+    }
+
+    /// Start the timer of a message that has arrived, unless it is running.
+    fn start_timer(&mut self, key: MessageKey, now: u64) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE messages SET expires_at = ?2 + ttl, ttl = NULL
+             WHERE id = ?1 AND ttl IS NOT NULL",
+            params![key.0, sql_time(now)],
+        )?;
+        Ok(())
     }
 
     /// Change the delivery state of one of our messages. A confirmed message
@@ -363,13 +400,14 @@ impl Store {
     }
 
     /// Note that `from` confirmed one of our messages in `thread` and stop
-    /// sending it to them. Returns `None` if there is no such message. The
+    /// sending it to them. Its timer starts at `now`. Returns `None` if there is no such message. The
     /// caller must have checked that `from` belongs to the group.
     pub fn add_receipt(
         &mut self,
         thread: Thread,
         from: ContactId,
         msg_id: &MsgId,
+        now: u64,
     ) -> Result<Option<MessageKey>, StoreError> {
         if matches!(thread, Thread::Contact(id) if id != from) {
             return Ok(None);
@@ -392,6 +430,7 @@ impl Store {
             )?;
             if matches!(thread, Thread::Contact(_)) {
                 s.set_status(MessageKey(key), Status::Delivered)?;
+                s.start_timer(MessageKey(key), now)?;
             }
             Ok(Some(MessageKey(key)))
         })
@@ -422,7 +461,8 @@ impl Store {
     // ---- attachments ----
 
     /// Store a chunk of an attachment announced by `from`. Works in any order
-    /// and continues after a restart.
+    /// and continues after a restart. When it is complete, its timer starts at
+    /// `now`.
     pub fn add_chunk(
         &mut self,
         thread: Thread,
@@ -430,6 +470,7 @@ impl Store {
         parent: &MsgId,
         index: u32,
         data: &[u8],
+        now: u64,
     ) -> Result<ChunkOutcome, StoreError> {
         let (filter, id) = thread_filter(thread);
         let sql = format!(
@@ -460,7 +501,13 @@ impl Store {
             *slot = 1;
         }
         let (status, outcome) = if have.contains(&0) {
-            (Status::Receiving, ChunkOutcome::Pending)
+            {
+                let received = received_bytes(info, &have);
+                (
+                    Status::Receiving,
+                    ChunkOutcome::Pending(message.key, received),
+                )
+            }
         } else if self.files.matches(keys, file, info)? {
             (Status::Received, ChunkOutcome::Complete(message.key))
         } else {
@@ -471,6 +518,9 @@ impl Store {
             "UPDATE messages SET status = ?2, have = ?3 WHERE id = ?1",
             params![key, status as i64, have],
         )?;
+        if status == Status::Received {
+            self.start_timer(message.key, now)?;
+        }
         Ok(outcome)
     }
 
@@ -533,12 +583,12 @@ impl Store {
     }
 
     /// Delete messages whose timer ran out and, if `keep_secs` is set, all
-    /// messages stored longer ago than that. Returns how many. Works while
-    /// locked.
+    /// messages stored longer ago than that. Messages still on their way are
+    /// kept. Returns how many were deleted. Works while locked.
     pub fn purge(&mut self, now: u64, keep_secs: Option<u64>) -> Result<usize, StoreError> {
         let cutoff = keep_secs.map(|keep| sql_time(now.saturating_sub(keep)));
         let keys = self.message_keys(
-            "expires_at <= ?1 OR stored_at < ?2",
+            &format!("(expires_at <= ?1 OR stored_at < ?2) AND NOT {ON_THE_WAY}"),
             params![sql_time(now), cutoff],
         )?;
         self.atomic(|s| {
@@ -561,6 +611,15 @@ impl Store {
         let rows = stmt.query_map(params, |r| r.get(0).map(MessageKey))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// Size of the chunks we have, given as one byte per chunk.
+fn received_bytes(info: &MediaInfo, have: &[u8]) -> u64 {
+    let present = (0..).zip(have).filter(|(_, have)| **have != 0);
+    present
+        .filter_map(|(index, _)| chunk_len(info, index))
+        .map(|len| len as u64)
+        .sum()
 }
 
 pub(crate) fn damaged(_: rusqlite::types::FromSqlError) -> StoreError {

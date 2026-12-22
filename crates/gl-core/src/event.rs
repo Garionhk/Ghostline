@@ -7,6 +7,9 @@ pub enum Event {
     /// A message, ours or theirs, was added to a conversation. Attachments are
     /// reported once complete.
     Message(Thread, MessageKey),
+    /// An attachment is arriving: how many bytes of it we have. The first
+    /// report, with none, is its announcement.
+    Receiving(MessageKey, u64),
     /// The delivery state of one of our messages changed.
     MessageChanged(MessageKey),
     /// Messages were deleted or expired.

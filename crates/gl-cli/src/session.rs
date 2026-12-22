@@ -504,7 +504,7 @@ impl Session {
             Event::Locked => println!("* locked, /unlock to continue"),
             Event::Unlocked => println!("* unlocked"),
             Event::Wiped => println!("* all data is gone"),
-            Event::MessagesDeleted | Event::ContactChanged(_) => {}
+            Event::MessagesDeleted | Event::ContactChanged(_) | Event::Receiving(..) => {}
         }
         Ok(())
     }

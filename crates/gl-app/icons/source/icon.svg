@@ -1,18 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2bcf79"/>
-      <stop offset="1" stop-color="#05723f"/>
-    </linearGradient>
-  </defs>
-  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#tile)"/>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="#000"/>
   <!-- One line drifts in, becomes the ghost, and drifts out again. -->
-  <g fill="none" stroke="#fff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round">
+  <g fill="none" stroke="#2ecc10" stroke-width="44" stroke-linecap="round" stroke-linejoin="round">
     <path d="M226 478H308Q352 478 352 434A252 252 0 0 1 856 434V798a63 63 0 0 1-126 0a63 63 0 0 1-126 0a63 63 0 0 1-126 0a63 63 0 0 1-126 0V734Q352 690 308 690H256"/>
     <path d="M146 584H372"/>
     <path d="M572 548q38 40 76 0" stroke-width="26"/>
   </g>
-  <g fill="#fff">
+  <g fill="#2ecc10">
     <ellipse cx="524" cy="456" rx="34" ry="48"/>
     <ellipse cx="696" cy="456" rx="34" ry="48"/>
   </g>

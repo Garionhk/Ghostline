@@ -53,6 +53,10 @@ class App {
     app.socket = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((done) => (app.socket.onopen = done));
     app.waiting = new Map();
+    app.socket.onclose = () => {
+      app.closed = true;
+      for (const [id, done] of app.waiting) done({ id, error: "closed" });
+    };
     app.socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
       if (message.id) app.waiting.get(message.id)(message);
@@ -67,6 +71,7 @@ class App {
 
   id = 0;
   send(method, params = {}) {
+    if (this.closed) throw new Error(`${this.name}'s window is gone (exit code ${this.process.exitCode})`);
     const id = ++this.id;
     this.socket.send(JSON.stringify({ id, method, params }));
     return new Promise((done) => this.waiting.set(id, done));
@@ -193,6 +198,8 @@ async function test() {
   await app.see("dialog .qr");
   await app.shot("03-card");
   const card = await app.eval(`document.querySelector("dialog textarea").value`);
+  for (const [width, height] of [[1020, 660], [720, 480], [720, 400]]) await cardFits(app, width, height);
+  await app.send("Emulation.clearDeviceMetricsOverride");
   await app.click("dialog button", "Copy card");
   await app.see("#toast", "Copied");
   await app.press("Escape");
@@ -245,6 +252,30 @@ async function test() {
   await app.click(".theirs .file button", "View");
   await app.see("#toast", "cannot be shown");
   await app.gone("dialog");
+
+  step("download progress");
+  const big = join(temp, "holiday.mp4");
+  writeFileSync(big, Buffer.alloc(30_000_000, "film"));
+  await app.eval(`(() => {
+    window.seen = [];
+    new MutationObserver(() => {
+      const e = document.querySelector(".theirs progress");
+      if (e) seen.push([e.value, e.max, document.querySelector(".progress-text").textContent]);
+    }).observe(document.querySelector(".messages"), { subtree: true, childList: true, characterData: true, attributes: true });
+  })()`);
+  bob.say(`/send ${big}`);
+  await until("the file is a third there", () => app.eval(`document.querySelector(".theirs progress")?.value > 1e7`));
+  await app.shot("04-progress");
+  await until("the file is complete", () => app.eval(`!document.querySelector(".theirs progress") && !!${App.find(".theirs .file .btn", "Save as")} && document.querySelectorAll(".theirs .file")[2]?.querySelectorAll(".btn").length > 0`), 120);
+  const seen = await app.eval("window.seen");
+  const values = seen.map(([value]) => value);
+  console.log(`  ${new Set(values).size} steps, for example "${seen[seen.length >> 1][2]}"`);
+  if (new Set(values).size < 20) throw new Error(`too few steps: ${values}`);
+  if (values.some((v, i) => v < values[i - 1])) throw new Error(`progress went back: ${values}`);
+  for (const [value, max, text] of seen) {
+    same(max, 30_000_000, "size");
+    if (!text.includes(`${Math.floor((100 * value) / max)}%`)) throw new Error(`${value} shown as ${text}`);
+  }
 
   step("verify");
   await app.click(".pill");
@@ -394,6 +425,39 @@ async function test() {
 
   for (const { name, errors } of [app, after]) {
     if (errors.length) throw new Error(`errors in ${name}'s console: ${JSON.stringify(errors, null, 1)}`);
+  }
+}
+
+/** In a small window the card dialog scrolls; nothing in it is squeezed. */
+async function cardFits(app, width, height) {
+  const size = `${width}x${height}`;
+  await app.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 0, mobile: false });
+  await until(`the window is ${size}`, () => app.eval(`innerWidth === ${width} && innerHeight === ${height}`));
+  const look = () =>
+    app.eval(`(() => {
+      const d = document.querySelector("dialog");
+      const [qr, card] = [d.querySelector(".qr"), d.querySelector("textarea")].map((e) => e.getBoundingClientRect());
+      return {
+        qr: [qr.width, qr.height].map(Math.round).join("x"),
+        card: Math.round(card.height),
+        top: d.scrollTop,
+        hidden: d.scrollHeight - d.clientHeight,
+        inside: d.getBoundingClientRect().bottom <= innerHeight,
+      };
+    })()`);
+  const before = await look();
+  await app.shot(`03-card-${size}`);
+  console.log(`  ${size}: ${JSON.stringify(before)}`);
+  same(before.qr, "270x270", `QR code at ${size}`);
+  if (before.card < 60) throw new Error(`the card's text is squeezed at ${size}`);
+  same(before.inside, true, `the dialog fits at ${size}`);
+  if (before.hidden > 0) {
+    const wheel = (deltaY) => app.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: width / 2, y: height / 2, deltaX: 0, deltaY });
+    await wheel(2000);
+    await until(`the wheel scrolls to the end at ${size}`, async () => (await look()).top >= before.hidden - 1);
+    await app.shot(`03-card-${size}-end`);
+    await wheel(-2000);
+    await until(`the wheel scrolls back at ${size}`, async () => (await look()).top === 0);
   }
 }
 

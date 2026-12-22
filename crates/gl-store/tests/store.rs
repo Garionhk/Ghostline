@@ -394,11 +394,14 @@ fn receipts() {
 
     // Only the recipient can confirm.
     for thread in [Thread::Contact(eve), Thread::Contact(bob)] {
-        assert_eq!(store.add_receipt(thread, eve, &new.msg_id).unwrap(), None);
+        assert_eq!(
+            store.add_receipt(thread, eve, &new.msg_id, NOW).unwrap(),
+            None
+        );
     }
     assert_eq!(store.due(bob, false, NOW, 9).unwrap().len(), 1);
     for _ in 0..2 {
-        let confirmed = store.add_receipt(Thread::Contact(bob), bob, &new.msg_id);
+        let confirmed = store.add_receipt(Thread::Contact(bob), bob, &new.msg_id, NOW);
         assert_eq!(confirmed.unwrap(), Some(key));
     }
     assert!(store.due(bob, false, NOW, 9).unwrap().is_empty());
@@ -425,8 +428,8 @@ fn groups_and_their_receipts() {
 
     let new = text(thread, None, "to all");
     let sent = store.add_message(&new).unwrap().unwrap();
-    store.add_receipt(thread, bob, &new.msg_id).unwrap();
-    store.add_receipt(thread, eve, &new.msg_id).unwrap();
+    store.add_receipt(thread, bob, &new.msg_id, NOW).unwrap();
+    store.add_receipt(thread, eve, &new.msg_id, NOW).unwrap();
     assert_eq!(store.message(sent).unwrap().delivered_to, 2);
     store.add_message(&text(thread, Some(bob), "yo")).unwrap();
     store
@@ -558,7 +561,7 @@ fn attachments_arrive_in_any_order_across_restarts() {
     new.body = media(info);
     let parent = new.msg_id;
 
-    let add = |s: &mut Store, i, data: &[u8]| s.add_chunk(thread, from, &parent, i, data);
+    let add = |s: &mut Store, i, data: &[u8]| s.add_chunk(thread, from, &parent, i, data, NOW);
     assert_eq!(
         add(&mut store, 0, &chunk(0)).unwrap(),
         ChunkOutcome::Unexpected
@@ -567,7 +570,7 @@ fn attachments_arrive_in_any_order_across_restarts() {
     assert_eq!(store.unread(thread).unwrap(), 0);
     assert_eq!(
         add(&mut store, 2, &chunk(2)).unwrap(),
-        ChunkOutcome::Pending
+        ChunkOutcome::Pending(key, chunk(2).len() as u64)
     );
     // Wrong length or position.
     for (i, bytes) in [
@@ -587,7 +590,7 @@ fn attachments_arrive_in_any_order_across_restarts() {
     assert!(store.read_attachment(&message).is_err());
     assert_eq!(
         add(&mut store, 0, &chunk(0)).unwrap(),
-        ChunkOutcome::Pending
+        ChunkOutcome::Pending(key, (chunk(0).len() + chunk(2).len()) as u64)
     );
     // A corrupt chunk is only noticed at the end; everything is asked for again.
     let mut bad = chunk(1).to_vec();
@@ -596,11 +599,14 @@ fn attachments_arrive_in_any_order_across_restarts() {
         add(&mut store, 1, &bad).unwrap(),
         ChunkOutcome::Mismatch(key)
     );
+    let mut received = 0;
     for i in [1, 2] {
+        received += chunk(i).len() as u64;
         assert_eq!(
             add(&mut store, i, &chunk(i)).unwrap(),
-            ChunkOutcome::Pending
+            ChunkOutcome::Pending(key, received)
         );
+        assert_eq!(store.message(key).unwrap().received, Some(received));
     }
     assert_eq!(
         add(&mut store, 0, &chunk(0)).unwrap(),
@@ -788,6 +794,58 @@ fn purge_works_while_locked() {
     assert_eq!(store.purge(NOW + 10, Some(500)).unwrap(), 1);
     store.unlock(setup.me.at_rest_keys()).unwrap();
     assert_eq!(texts(&store, thread), ["timer 100", "new"]);
+}
+
+/// Version 0.1.0 started the timer at once, even for undelivered messages.
+#[test]
+fn data_from_version_0_1_0_is_upgraded() {
+    let setup = Setup::new();
+    let mut store = setup.open();
+    let id = store
+        .add_contact(contact(&Identity::generate("Bob")))
+        .unwrap();
+    let thread = Thread::Contact(id);
+    let mut add = |body: &str| {
+        store
+            .add_message(&text(thread, None, body))
+            .unwrap()
+            .unwrap()
+    };
+    let (waiting, delivered) = (add("waiting"), add("delivered"));
+    let entry = NewOutboxEntry {
+        contact: id,
+        recipient: id,
+        message: Some(waiting),
+        ack: random(),
+        urgent: false,
+        item: OutboxItem::Chunk { index: 0 },
+    };
+    store.enqueue(&entry, NOW).unwrap();
+    drop(store);
+    let conn = Connection::open(setup.dir.path().join(DB_FILE_NAME)).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE messages DROP COLUMN ttl;
+         UPDATE messages SET expires_at = stored_at + 30;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = setup.open();
+    let timer = |s: &Store, key| {
+        let message = s.message(key).unwrap();
+        (message.ttl, message.expires_at)
+    };
+    assert_eq!(timer(&store, waiting), (Some(30), None));
+    assert_eq!(timer(&store, delivered), (None, Some(NOW + 30)));
+    assert_eq!(store.purge(NOW + 60, Some(1)).unwrap(), 1);
+    let id_of_waiting = store.message(waiting).unwrap().msg_id;
+    for now in [NOW + 100, NOW + 120] {
+        // A repeated confirmation does not start the timer again.
+        store.add_receipt(thread, id, &id_of_waiting, now).unwrap();
+        assert_eq!(timer(&store, waiting), (None, Some(NOW + 130)));
+    }
+    assert_eq!(store.purge(NOW + 130, None).unwrap(), 1);
 }
 
 #[test]

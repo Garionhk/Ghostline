@@ -26,7 +26,7 @@ binary (Arti later), an Android-ready core, and the clean-slate protocol in §2.
 | At rest | Message bodies, names, onion addresses and attachments are encrypted with keys derived from the master key. Secure delete (SQLite `secure_delete`, column scrub, file shred, VACUUM). |
 | Privacy features | Idle auto-lock (keys dropped; inbound frames buffered as ciphertext), per-chat disappearing timer, global auto-delete, panic wipe (Ctrl+Shift+W). |
 | Transports | LAN: mDNS discovery + direct connection. Internet: Tor v3 onion service with a stable address, SOCKS dialing, bridges/obfs4. Presence probes. Outbox with backoff. |
-| UI | Frameless dark theme with orange accent and Space Grotesk font. Sidebar for contacts and groups, chat pane, dialogs (unlock/create, identity+QR, add contact, verify, settings, groups). |
+| UI | Frameless black theme with neon green accent and Space Grotesk font. Sidebar for contacts and groups, chat pane, dialogs (unlock/create, identity+QR, add contact, verify, settings, groups). |
 | i18n | English, 繁體中文 (default), 简体中文. The existing JSON catalogs are reused as content. |
 
 ## 2. Clean-slate protocol (possible now that compatibility is dropped)

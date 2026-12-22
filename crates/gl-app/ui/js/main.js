@@ -263,6 +263,10 @@ function onCore(event) {
     case "wiped":
       showGate(false);
       return;
+    case "receiving":
+      // Only the announcement changes more than a progress bar.
+      if (event.received) return view.progress(event.key, event.received);
+      break;
     case "message":
       // Lets the taskbar button blink if we are in the background.
       if (!document.hasFocus()) api("message", { key: event.key }).catch(() => {});

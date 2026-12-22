@@ -347,6 +347,64 @@ fn disappearing_messages_go_on_both_sides() {
 }
 
 #[test]
+fn nothing_disappears_before_it_is_delivered() {
+    let mut w = World::new(2);
+    let (to_b, to_a) = (w.chat(0, 1), w.chat(1, 0));
+    let id = w.id(0, 1);
+    w.at(0).set_disappear(id, Some(30)).unwrap();
+    w.at(0).set_keep_secs(Some(3600)).unwrap();
+    w.say(0, to_b, "secret");
+    let (path, data) = w.file(0, "photo.jpg", 12 * 256 * 1024);
+    w.at(0).send_file(to_b, &path).unwrap();
+    w.wait(20);
+    w.wait(20);
+    assert_eq!(w.texts(0, to_b).len(), 2);
+
+    // The text arrives and the file does so only partly.
+    w.connect(0, 1);
+    for _ in 0..12 {
+        w.deliver(0);
+    }
+    w.disconnect(0, 1);
+    assert_eq!(w.texts(1, to_a), ["secret", "[photo.jpg Receiving]"]);
+    w.wait(40);
+    assert_eq!(w.texts(1, to_a), ["[photo.jpg Receiving]"]);
+    assert_eq!(w.texts(0, to_b), ["[photo.jpg Sent]"]);
+
+    w.connect(0, 1);
+    w.settle();
+    assert_eq!(w.received(1, to_a).unwrap(), data);
+    w.wait(29);
+    assert_eq!(w.texts(0, to_b), ["[photo.jpg Delivered]"]);
+    assert_eq!(w.texts(1, to_a), ["[photo.jpg Received]"]);
+    w.wait(11);
+    assert_eq!(w.texts(0, to_b), [""; 0]);
+    assert_eq!(w.texts(1, to_a), [""; 0]);
+
+    // Progress was reported from the announcement on, without going back.
+    let reported = w.nodes[1].events.iter().filter_map(|e| match e {
+        Event::Receiving(_, received) => Some(*received),
+        _ => None,
+    });
+    let reported: Vec<u64> = reported.collect();
+    assert_eq!(reported[0], 0);
+    assert!(reported.is_sorted(), "{reported:?}");
+    assert_eq!(*reported.last().unwrap(), 11 * 256 * 1024);
+
+    // The same for the general limit, here after days.
+    w.at(0).set_disappear(id, None).unwrap();
+    w.disconnect(0, 1);
+    w.say(0, to_b, "late");
+    w.wait(3 * DAY);
+    assert_eq!(w.texts(0, to_b), ["late"]);
+    w.connect(0, 1);
+    w.settle();
+    assert_eq!(w.texts(1, to_a), ["late"]);
+    w.wait(11);
+    assert_eq!(w.texts(0, to_b), [""; 0]);
+}
+
+#[test]
 fn messages_received_while_locked_appear_after_unlock() {
     let mut w = World::new(2);
     let (to_b, to_a) = (w.chat(0, 1), w.chat(1, 0));
