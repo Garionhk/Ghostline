@@ -9,6 +9,26 @@ Ghostline is a clean-slate Rust rewrite of the earlier Python "Umbellar" app.
 It keeps the features but uses its own protocol and storage formats, and it does
 not interoperate with Umbellar. See [PLAN.md](PLAN.md) for the roadmap.
 
+## Download
+
+These links always lead to the [latest release](https://github.com/Garionhk/Ghostline/releases/latest).
+
+| Your computer | Download |
+|---|---|
+| **Windows, Mac and Linux in one folder**, for a USB stick | [Ghostline-all.zip](https://github.com/Garionhk/Ghostline/releases/latest/download/Ghostline-all.zip) |
+| Windows 10 or 11 | [Ghostline-windows.zip](https://github.com/Garionhk/Ghostline/releases/latest/download/Ghostline-windows.zip) |
+| Mac with an Apple chip (M1 or newer) | [Ghostline-macos-apple-silicon.tar.gz](https://github.com/Garionhk/Ghostline/releases/latest/download/Ghostline-macos-apple-silicon.tar.gz) |
+| Mac with an Intel chip | [Ghostline-macos-intel.tar.gz](https://github.com/Garionhk/Ghostline/releases/latest/download/Ghostline-macos-intel.tar.gz) |
+| Linux, 64-bit Intel or AMD | [Ghostline-linux.tar.gz](https://github.com/Garionhk/Ghostline/releases/latest/download/Ghostline-linux.tar.gz) |
+
+Unpack it and start Ghostline; nothing is installed. Windows may warn you and a Mac blocks
+the first start, because the programs are not signed. The
+[release page](https://github.com/Garionhk/Ghostline/releases/latest) says what to do.
+Linux needs [WebKitGTK 4.1](#portable-version).
+
+[SHA256SUMS.txt](https://github.com/Garionhk/Ghostline/releases/latest/download/SHA256SUMS.txt)
+lists the checksums of the files.
+
 ## How Ghostline connects you
 
 **There is no Ghostline server.** Most messengers send your messages through a company's
